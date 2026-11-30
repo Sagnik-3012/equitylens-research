@@ -25,6 +25,12 @@ from equitylens.fmp import FMPClient, normalize_fmp_records
 from equitylens.market import finnhub_quote as parse_finnhub_quote
 from equitylens.market import yahoo_quote_with_fallback
 from equitylens.prowess_local import load_local_company
+from equitylens.scoring import (
+    compute_efqrs,
+    compute_efsd,
+    compute_trajectories,
+    evaluate_deterioration_signals,
+)
 from equitylens.screener import ScreenerClient
 from equitylens.symbols import ResolvedSymbol, parse_symbol
 from equitylens.yahoo import fetch_yahoo_statements
@@ -57,7 +63,11 @@ class StatementBundle:
     canonical: pd.DataFrame = field(default_factory=pd.DataFrame)
     metrics: pd.DataFrame = field(default_factory=pd.DataFrame)
     alerts: list[dict[str, str]] = field(default_factory=list)
-    signal: dict[str, Any] = field(default_factory=dict)
+    signal: dict[str, Any] = field(default_factory=dict)  # legacy EFRIS compatibility
+    efqrs: dict[str, Any] = field(default_factory=dict)
+    efsd: dict[str, Any] = field(default_factory=dict)
+    trajectories: dict[str, dict[str, str]] = field(default_factory=dict)
+    deterioration: dict[str, Any] = field(default_factory=dict)
     analysis: dict[str, Any] = field(default_factory=dict)
     anomalies: pd.DataFrame = field(default_factory=pd.DataFrame)
     anomaly_note: str = ""
@@ -69,16 +79,11 @@ def fetch_market_quote_bundle(
     keys: dict[str, str] | None = None,
     range_str: str = "1y",
 ) -> QuoteBundle:
-    """Fetch live/delayed market quote and 1Y price history using market-appropriate routing.
-
-    India (NSE/BSE): Yahoo Finance (.NS -> .BO) -> FMP (.NS/.BO) -> Finnhub (.NS/.BO)
-    US / Global:     Finnhub -> FMP -> Yahoo Finance (Yahoo chart always attempted for price history)
-    """
+    """Fetch live/delayed market quote and 1Y price history using market-appropriate routing."""
     keys = keys or {}
     resolved = parse_symbol(query, market=market)
     bundle = QuoteBundle()
 
-    # Always attempt Yahoo Finance for OHLCV price history (and as primary quote for India).
     try:
         y_quote, y_chart = yahoo_quote_with_fallback(resolved.yahoo_candidates, range_str=range_str)
         bundle.price_history = y_chart
@@ -92,7 +97,6 @@ def fetch_market_quote_bundle(
         bundle.errors["Yahoo Finance (quote/chart)"] = str(exc)
         y_quote = None
 
-    # For global stocks (or Indian fallback if Yahoo fails), try Finnhub and FMP.
     fh_key = str(keys.get("FINNHUB_API_KEY") or "").strip()
     fmp_key = str(keys.get("FMP_API_KEY") or "").strip()
 
@@ -149,11 +153,7 @@ def fetch_statements_and_analyze(
     keys: dict[str, str] | None = None,
     local_prowess_db: Path | None = None,
 ) -> StatementBundle:
-    """Fetch statements across free-first provider chains and run EquityLens analytics.
-
-    India (NSE/BSE) order: Screener.in -> Fincrux -> Yahoo Finance -> FMP -> Finnhub -> Local Prowess
-    US / Global order:     FMP -> Yahoo Finance -> Finnhub
-    """
+    """Fetch statements across free-first provider chains and run EquityLens analytics (EFQRS + EFSD)."""
     keys = keys or {}
     resolved = parse_symbol(query, market=market)
     freq = "quarterly" if str(frequency).strip().lower() == "quarterly" else "annual"
@@ -180,7 +180,6 @@ def fetch_statements_and_analyze(
     # INDIA CHAIN: Screener.in -> Fincrux -> Yahoo -> FMP -> Finnhub -> Local Prowess
     # ------------------------------------------------------------------
     if resolved.market == "india":
-        # 1. Screener.in (free, ~10Y Indian Ind AS statements in ₹ Crore + valuation ratios)
         try:
             scr = ScreenerClient().fetch_company(
                 resolved.screener_symbol, frequency=freq, basis=req_basis, limit=limit
@@ -213,7 +212,6 @@ def fetch_statements_and_analyze(
         except Exception as exc:
             bundle.errors["Screener.in"] = str(exc)
 
-        # 2. Fincrux (only invoke if statements are still missing — preserves 5 calls/day Hobby quota!)
         if missing() and fincrux_key:
             try:
                 fc = FincruxClient(fincrux_key)
@@ -246,7 +244,6 @@ def fetch_statements_and_analyze(
             except Exception as exc:
                 bundle.errors["Fincrux"] = str(exc)
 
-        # 3. Yahoo Finance (yfinance) — free fallback for NSE/BSE (.NS / .BO), scaled to ₹ Crore
         if missing():
             try:
                 yf_res = fetch_yahoo_statements(
@@ -264,7 +261,6 @@ def fetch_statements_and_analyze(
             except Exception as exc:
                 bundle.errors["Yahoo Finance (statements)"] = str(exc)
 
-        # 4. FMP (optional paid/supported fallback with .NS/.BO preserved)
         if missing() and fmp_key:
             fmp_client = FMPClient(fmp_key)
             for stmt_key in missing():
@@ -279,7 +275,6 @@ def fetch_statements_and_analyze(
                 except Exception as exc:
                     bundle.errors[f"FMP ({stmt_key})"] = str(exc)
 
-        # 5. Finnhub (optional Enterprise/paid fallback with .NS/.BO)
         if missing() and finnhub_key:
             fh_client = FinnhubClient(finnhub_key)
             code_map = {"income": "ic", "balance": "bs", "cashflow": "cf"}
@@ -294,7 +289,6 @@ def fetch_statements_and_analyze(
                 except Exception as exc:
                     bundle.errors[f"Finnhub ({stmt_key})"] = str(exc)
 
-        # 6. Optional private local Prowess SQLite fallback
         if missing() and local_prowess_db is not None and local_prowess_db.exists():
             try:
                 p_name, p_df = load_local_company(resolved.base, local_prowess_db)
@@ -363,24 +357,25 @@ def fetch_statements_and_analyze(
                 except Exception as exc:
                     bundle.errors[f"Finnhub ({stmt_key})"] = str(exc)
 
-    # Mark unavailable statements cleanly.
     for s in needed:
         bundle.sources.setdefault(s, "Unavailable")
 
-    # Detect financial/banking issuers so the dashboard can show the appropriate model caveat.
     bundle.is_financial = is_financial_sector(
         company_name=bundle.company_name,
         sector_text=bundle.sector_text,
         raw_frames=bundle.raw_tables,
     )
 
-    # Canonicalize & compute analytics across all retrieved statements (supports single or mixed providers!).
     if bundle.normalized:
         bundle.canonical = canonicalize(bundle.normalized)
         if not bundle.canonical.empty:
             bundle.metrics = calculate_metrics(bundle.canonical, frequency=freq)
             bundle.alerts = research_alerts(bundle.metrics)
             bundle.signal = equitylens_resilience_signal(bundle.metrics)
+            bundle.efqrs = compute_efqrs(bundle.metrics, frequency=freq)
+            bundle.efsd = compute_efsd(bundle.metrics, frequency=freq)
+            bundle.trajectories = compute_trajectories(bundle.metrics, frequency=freq)
+            bundle.deterioration = evaluate_deterioration_signals(bundle.metrics, frequency=freq)
             unique_sources = sorted({v for v in bundle.sources.values() if v != "Unavailable"})
             src_text = ", ".join(unique_sources) if unique_sources else "configured providers"
             bundle.analysis = build_research_analysis(
@@ -389,7 +384,11 @@ def fetch_statements_and_analyze(
                 frequency=freq,
                 unit_label=bundle.unit_label,
                 source_label=src_text,
+                efqrs=None if bundle.is_financial else bundle.efqrs,
+                efsd=None if bundle.is_financial else bundle.efsd,
+                trajectories=bundle.trajectories,
             )
             bundle.anomalies, bundle.anomaly_note = ml_anomaly_screen(bundle.metrics)
 
     return bundle
+
