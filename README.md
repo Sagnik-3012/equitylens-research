@@ -1,53 +1,45 @@
-# EquityLens — Equity Research Dashboard
+# EquityLens — Equity Research & Quality Intelligence Dashboard
 
-A Python/Streamlit equity research dashboard designed for **Indian NSE/BSE listed companies** (and US/Global equities). It pulls market quotes, 1-year price history, and multi-year annual/quarterly financial statements across free-first data providers, normalises them into a unified analytical schema, and generates ratio trends, rule-based forensic alerts, an Isolation Forest anomaly screen, and an analyst triage view.
+A Python/Streamlit equity research dashboard built for **Indian NSE/BSE listed companies** (and US/Global equities). Beyond standard ratio tables, EquityLens implements two proprietary cross-statement analytical frameworks—**EFQRS** and **EFSD**—to help analysts assess how reliably a company converts growth, accounting profits, and capital into sustainable financial strength.
 
-## Key Features
+## Proprietary Analytical Frameworks
 
-- **Exchange-aware symbol routing (`equitylens/symbols.py`):** Prevents Indian/US ticker collisions (e.g., `TCS` on NSE vs. US, `INFY.NS` vs. `INFY.BO`, or 6-digit BSE codes like `500209`).
-- **Works out-of-the-box for Indian stocks with zero API keys:**
-  - **Quotes & 1Y Price History:** Yahoo Finance (`.NS` → `.BO` automatic fallback) enriched with Screener.in valuation ratios (`Market Cap`, `P/E`, `ROCE`, `ROE`, `52W High/Low`).
-  - **Financial Statements (₹ Crore):** Screener.in (`#profit-loss`, `#quarters`, `#balance-sheet`, `#cash-flow`, `#ratios`, consolidated → standalone automatic fallback) → Fincrux (24-hour cached to protect the 5 calls/day Hobby limit) → Yahoo Finance (`yfinance`, auto-scaled to ₹ Crore) → FMP → Finnhub → optional private local CMIE Prowess SQLite.
-- **US / Global Equity Support:** Switch the sidebar Market selector to **US / Global** for Finnhub / FMP / Yahoo Finance routing (auto-scaled to USD Millions).
-- **Analytics & Forensic Screening:**
-  - Annual and quarterly YoY growth (4-quarter lag to avoid seasonality), operating & net margins, CFO/Net Income, Debt/Assets, Debt/Equity, Interest Coverage, Current Ratio, ROE, ROA, Receivables-vs-Revenue gap, and Free Cash Flow.
-  - Automatic detection of Banks, NBFCs, and Insurers so non-financial leverage/EFRIS models are withheld with an explicit sector caveat.
-  - Rule-based research alerts, Isolation Forest ML anomaly screen (requires $\ge 12$ complete periods), EFRIS 0–100 prototype signal, interactive Plotly charts, and one-click CSV exports.
+### 1. EFQRS — EquityLens Financial Quality & Resilience Score (0–100)
+$$\text{EFQRS} = 0.25\,\text{GQ} + 0.25\,\text{ECI} + 0.20\,\text{BSR} + 0.15\,\text{CER} + 0.15\,\text{OC}$$
 
-## Data Provider Free-Tier Reality
+- **Growth Quality (GQ — 25%):** Evaluates YoY Revenue, Operating Profit, Net Income, and CFO growth with an explicit divergence penalty $D_g = \max(0, g_{\text{Revenue}} - g_{\text{CFO}})$ and standardized coherence adjustment.
+- **Earnings-to-Cash Integrity (ECI — 25%):** Anchored on multi-period cumulative cash conversion ($\sum \text{CFO} / \sum \text{Net Income}$ over 3–5 years) alongside latest CFO/NI, CFO/Revenue, and FCF/Net Income.
+- **Balance Sheet Stress Resistance (BSR — 20%):** Combines Debt/Assets, Debt/Equity, Interest Coverage, Current Ratio, Cash/Debt cushion, and leverage evolution $\Delta L = (\text{Debt}_t - \text{Debt}_{t-1})/\text{Debt}_{t-1}$ with debt-free guardrails.
+- **Capital Efficiency & Retention (CER — 15%):** Combines ROE, ROA, Reserves growth, asset-vs-earnings growth coherence, and guarded incremental earnings-to-assets ($\Delta \text{Net Income} / \Delta \text{Assets}$).
+- **Operating Consistency (OC — 15%):** Scores multi-period stability via $1 / (1 + \sigma)$ across Operating Margin, Net Margin, Revenue Growth, CFO/Revenue, and Debt/Assets.
 
-| Provider | Free-Tier Coverage | Role in EquityLens |
-| :--- | :--- | :--- |
-| **Screener.in** | Public Indian NSE/BSE statements (~10Y Ind AS in ₹ Cr) + valuation ratios | Primary Indian statements + valuation highlights (no key needed) |
-| **Yahoo Finance** | Live/delayed `.NS`/`.BO`/US quotes, 1Y OHLCV charts, 4–5Y statements (`yfinance`) | Primary Indian quotes/charts + universal statement backup (no key needed) |
-| **Fincrux** | Indian NSE/BSE statements (Hobby plan: 5 calls/day) | Secondary Indian statements (only called when Screener misses; cached 24h) |
-| **FMP (`/stable/`)** | US equities (250 calls/day); NSE/BSE fundamentals mostly require paid plans | Primary US statements + optional Indian fallback |
-| **Finnhub** | US quotes/metrics; NSE/BSE & `/stock/financials` require paid/Enterprise plans | Primary US quotes + optional paid fallback |
+### 2. EFSD — EquityLens Financial Signal Divergence (0–100 + Historical Z-Scores)
+$$\text{EFSD} = \sum_{i=1}^{4} w_i D_i$$
 
-## Run Locally
+Presented **separately alongside EFQRS** (never merged into one number). Measures internal inconsistency across Income Statement, Cash Flow, and Balance Sheet using four equal-weighted signals:
+1. **Growth–Cash Divergence ($D_1$)**
+2. **Profit–Cash Divergence ($D_2$)**
+3. **Asset–Earnings Divergence ($D_3$)**
+4. **Debt–Performance Divergence ($D_4$)**
+
+### 3. Directional Trajectories & Deterioration Event Monitor ($Y_t$)
+- **Trajectories:** Classifies **Growth**, **Cash Conversion**, **Leverage**, and **Operating Margin** as `Improving`, `Stable`, or `Weakening`.
+- **Financial Deterioration Event Monitor:** Tracks the 5 rule-based deterioration conditions across the issuer's reported history (`Y_t = 1` when $\ge 2$ conditions trigger). Supervised ML deterioration probabilities are intentionally withheld until trained and calibrated on a multi-company point-in-time panel dataset (Phase 2).
+- **Sector Guardrail:** Banks, NBFCs, and Insurers are detected automatically and non-financial EFQRS/EFSD/forensic models are withheld with an explicit sector caveat.
+
+## Data Providers (Free-First)
+
+- **Indian Stocks (NSE/BSE — zero API keys needed):** Yahoo Finance (`.NS`/`.BO` quotes & 1Y charts) + Screener.in (Ind AS statements in ₹ Crore & valuation ratios) → Fincrux (24h cached backup) → Yahoo Finance (`yfinance`, scaled to ₹ Crore) → FMP → Finnhub → optional local CMIE Prowess SQLite.
+- **US / Global Stocks:** Finnhub / FMP / Yahoo Finance (scaled to USD Millions).
+
+## Run Locally & Test
 
 ```bash
 python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-### Optional API Keys
-
-Indian equities work without any API keys. To enable Fincrux, FMP, and Finnhub as secondary/global providers, create `.streamlit/secrets.toml` (never commit this file to Git):
-
-```toml
-FINCRUX_API_KEY = "your_fincrux_key"
-FMP_API_KEY = "your_fmp_key"
-FINNHUB_API_KEY = "your_finnhub_key"
-```
-
-## Run Tests
-
 ```bash
 python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
-
-## Deploy to Streamlit Community Cloud
-
-See [`DEPLOY_GUIDE.md`](DEPLOY_GUIDE.md). Main entry point: `app.py`. Dependencies: `requirements.txt`.
