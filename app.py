@@ -1,4 +1,4 @@
-"""EquityLens — Streamlit Equity Research Dashboard for Indian (NSE/BSE) & Global Equities."""
+"""EquityLens — Equity Research Dashboard with Proprietary EFQRS & EFSD Analytics."""
 from __future__ import annotations
 
 import os
@@ -12,7 +12,7 @@ import streamlit as st
 from equitylens.pipeline import fetch_market_quote_bundle, fetch_statements_and_analyze
 
 st.set_page_config(
-    page_title="EquityLens | Equity Research Dashboard",
+    page_title="EquityLens | Equity Research & Quality Intelligence",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -77,12 +77,113 @@ def _format_metric_value(val: float | None, fmt: str, unit_label: str = "₹ cro
     return f"{val:,.2f}"
 
 
+def _trajectory_badge(direction: str) -> str:
+    d = str(direction or "").lower()
+    if d == "improving":
+        return "🟢 Improving"
+    if d == "weakening":
+        return "🔴 Weakening"
+    if d == "stable":
+        return "🟡 Stable"
+    return "⚪ Insufficient data"
+
+
+def _score_color(score: float | None, inverse: bool = False) -> str:
+    if score is None:
+        return "#94a3b8"
+    if not inverse:
+        if score >= 80:
+            return "#16a34a"
+        if score >= 65:
+            return "#22c55e"
+        if score >= 50:
+            return "#eab308"
+        if score >= 35:
+            return "#f97316"
+        return "#dc2626"
+    # Inverse color scale for divergence (lower = better)
+    if score < 25:
+        return "#16a34a"
+    if score < 50:
+        return "#eab308"
+    if score < 75:
+        return "#f97316"
+    return "#dc2626"
+
+
+def _build_markdown_report(company_title: str, exchange_tag: str, stmt_bundle, active_quote, quote_provider: str) -> str:
+    lines = [
+        f"# EquityLens Research Report — {company_title} ({exchange_tag})",
+        "",
+        f"- **Frequency:** {stmt_bundle.frequency.title()} | **Basis:** {stmt_bundle.basis.title()} | **Unit:** {stmt_bundle.unit_label}",
+    ]
+    if active_quote and active_quote.get("price") is not None:
+        pfx = _currency_prefix(active_quote.get("currency", ""))
+        lines.append(f"- **Market Price:** {pfx}{active_quote['price']:,.2f} ({quote_provider} · {active_quote.get('timestamp', '')})")
+    lines.append("")
+
+    if not stmt_bundle.is_financial:
+        efqrs = stmt_bundle.efqrs or {}
+        efsd = stmt_bundle.efsd or {}
+        det = stmt_bundle.deterioration or {}
+        lines.append("## Proprietary EquityLens Scores")
+        lines.append(f"- **EFQRS (Financial Quality & Resilience):** {efqrs.get('score', 'N/A')} / 100 — {efqrs.get('band', 'N/A')}")
+        lines.append(f"- **EFSD (Cross-Statement Signal Divergence):** {efsd.get('score', 'N/A')} / 100 — {efsd.get('band', 'N/A')}")
+        lines.append(f"- **Deterioration Watchlist:** {det.get('watchlist_tier', 'N/A')} ({det.get('trigger_count', 0)}/5 conditions active)")
+        lines.append("")
+        lines.append("### EFQRS Component Breakdown")
+        for c in efqrs.get("components", []):
+            sc = f"{c['score']:.1f}/100" if c.get("score") is not None else "N/A"
+            lines.append(f"- **{c['name']} ({int(c['weight']*100)}%):** {sc} — {c.get('evidence', '')}")
+        lines.append("")
+        lines.append("### EFSD Divergence Signals")
+        for s in efsd.get("signals", []):
+            sc = f"{s['score']:.1f}/100 ({s['status']})" if s.get("score") is not None else "N/A"
+            z_txt = f", Z={s['z_score']:+.2f}" if s.get("z_score") is not None else ""
+            lines.append(f"- **{s['name']}:** {sc}{z_txt} — {s.get('evidence', '')}")
+        lines.append("")
+    else:
+        lines.append("> **Note:** Financial-sector issuer detected (Bank/NBFC/Insurance). Non-financial EFQRS/EFSD scoring is withheld.")
+        lines.append("")
+
+    if stmt_bundle.trajectories:
+        lines.append("## Directional Trajectories")
+        for k, v in stmt_bundle.trajectories.items():
+            lines.append(f"- **{k}:** {v['direction']} ({v['detail']})")
+        lines.append("")
+
+    analysis = stmt_bundle.analysis or {}
+    if analysis:
+        lines.append(f"## Analyst Assessment — {analysis.get('stance', '')}")
+        lines.append(analysis.get("summary", ""))
+        lines.append("")
+        if analysis.get("positives"):
+            lines.append("### Positive Signals")
+            for p in analysis["positives"]:
+                lines.append(f"- {p}")
+            lines.append("")
+        if analysis.get("concerns"):
+            lines.append("### Concerns & Limitations")
+            for c in analysis["concerns"]:
+                lines.append(f"- {c}")
+            lines.append("")
+        if analysis.get("recommendations"):
+            lines.append("### Recommended Analyst Follow-Up")
+            for r in analysis["recommendations"]:
+                lines.append(f"- {r}")
+            lines.append("")
+
+    lines.append("---")
+    lines.append("*Disclaimer: EFQRS and EFSD are heuristic analytical screening tools, not credit ratings, fraud determinations, or investment advice.*")
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------------
 # SIDEBAR CONTROLS
 # ------------------------------------------------------------------
 with st.sidebar:
     st.title("📈 EquityLens")
-    st.caption("Analyst first-pass screening & financial due diligence")
+    st.caption("EFQRS Quality · EFSD Divergence · Financial Due Diligence")
 
     with st.form("lookup_form"):
         market_label = st.selectbox(
@@ -92,8 +193,12 @@ with st.sidebar:
             help="Prevents ticker collisions like TCS (Tata Consultancy Services vs The Container Store).",
         )
         market_code = "india" if market_label.startswith("India") else "global"
-        placeholder = "INFY, TCS, RELIANCE, HDFCBANK, 500209" if market_code == "india" else "AAPL, MSFT, NVDA"
-        query_input = st.text_input("Ticker, company name, or BSE code", value=st.session_state.get("eq_query", ""), placeholder=placeholder)
+        placeholder = "INFY, TCS, RELIANCE, ITC, 500209" if market_code == "india" else "AAPL, MSFT, NVDA"
+        query_input = st.text_input(
+            "Ticker, company name, or BSE code",
+            value=st.session_state.get("eq_query", ""),
+            placeholder=placeholder,
+        )
         frequency_label = st.radio("Reporting frequency", ["Annual", "Quarterly"], horizontal=True)
         basis_label = st.radio(
             "Accounting basis (India)",
@@ -101,7 +206,13 @@ with st.sidebar:
             horizontal=True,
             help="Falls back automatically if a company reports only standalone or consolidated statements.",
         )
-        limit_val = st.slider("Periods to display", 3, 12, 6)
+        limit_val = st.slider(
+            "Periods to retrieve",
+            3,
+            12,
+            8,
+            help="Use 6–10 annual periods so cumulative ECI (3–5Y), Operating Consistency (OC), and EFSD historical Z-scores have rich coverage.",
+        )
         submitted = st.form_submit_button("Analyse Company", type="primary", use_container_width=True)
 
     if st.button("Refresh data (clear cache)", use_container_width=True):
@@ -111,7 +222,7 @@ with st.sidebar:
     st.divider()
     st.markdown("**Data provider status**")
     st.caption("🟢 Screener.in (India statements · no key)")
-    st.caption("🟢 Yahoo Finance (Quotes, charts & backup statements · no key)")
+    st.caption("🟢 Yahoo Finance (Quotes, 1Y charts & backup · no key)")
     st.caption(f"{'🟢' if API_KEYS['FINCRUX_API_KEY'] else '⚪'} Fincrux API (India backup · 24h cached)")
     st.caption(f"{'🟢' if API_KEYS['FMP_API_KEY'] else '⚪'} FMP API (Global primary / India backup)")
     st.caption(f"{'🟢' if API_KEYS['FINNHUB_API_KEY'] else '⚪'} Finnhub API (Global quotes / paid fundamentals)")
@@ -126,19 +237,20 @@ if submitted and query_input.strip():
     st.session_state["eq_limit"] = limit_val
 
 if "eq_query" not in st.session_state:
-    st.title("EquityLens Research Dashboard")
+    st.title("EquityLens — Financial Quality & Divergence Intelligence")
     st.markdown(
-        "Enter an Indian NSE/BSE symbol (e.g., **INFY**, **TCS**, **RELIANCE**, **ITC**, **TATAMOTORS**, or a 6-digit BSE code like **500209**) "
-        "or switch to **US / Global** in the sidebar to analyse global equities."
+        "Analyse Indian NSE/BSE or global listed companies using two proprietary cross-statement frameworks:\n"
+        "- **EFQRS (Financial Quality & Resilience Score, 0–100):** Measures how reliably a company converts growth, accounting profits, and capital into sustainable financial strength across **5 components** (Growth Quality, Earnings-to-Cash Integrity, Balance Sheet Stress Resistance, Capital Efficiency & Retention, and Operating Consistency).\n"
+        "- **EFSD (Financial Signal Divergence, 0–100):** Measures how internally inconsistent the Income Statement, Cash Flow Statement, and Balance Sheet are across **4 cross-statement divergence signals**."
     )
     quick_cols = st.columns(4)
     for col, sample in zip(quick_cols, ["INFY", "TCS", "RELIANCE", "ITC"]):
-        if col.button(f"Try {sample} (NSE)", use_container_width=True):
+        if col.button(f"Analyse {sample} (NSE)", use_container_width=True):
             st.session_state["eq_query"] = sample
             st.session_state["eq_market"] = "india"
             st.session_state["eq_frequency"] = "annual"
             st.session_state["eq_basis"] = "consolidated"
-            st.session_state["eq_limit"] = 6
+            st.session_state["eq_limit"] = 8
             st.rerun()
     st.stop()
 
@@ -146,16 +258,15 @@ active_query = st.session_state["eq_query"]
 active_market = st.session_state.get("eq_market", "india")
 active_freq = st.session_state.get("eq_frequency", "annual")
 active_basis = st.session_state.get("eq_basis", "consolidated")
-active_limit = int(st.session_state.get("eq_limit", 6))
+active_limit = int(st.session_state.get("eq_limit", 8))
 keys_tuple = tuple(sorted(API_KEYS.items()))
 
-with st.spinner(f"Fetching market data and financial statements for {active_query}..."):
+with st.spinner(f"Fetching market data, financial statements, and computing EFQRS/EFSD for {active_query}..."):
     quote_bundle = cached_market_quote(active_query, active_market, keys_tuple)
     stmt_bundle = cached_financial_bundle(
         active_query, active_market, active_freq, active_basis, active_limit, keys_tuple
     )
 
-# Resolve best display name and quote (Yahoo/Finnhub/FMP first, then Screener/Fincrux snapshot).
 company_title = (
     stmt_bundle.company_name
     if stmt_bundle.company_name and stmt_bundle.company_name != stmt_bundle.resolved.base
@@ -167,23 +278,27 @@ quote_provider = quote_bundle.provider if quote_bundle.quote else (
 )
 
 # ------------------------------------------------------------------
-# COMPANY HEADER & MARKET SNAPSHOT
+# HEADER & MARKET SNAPSHOT
 # ------------------------------------------------------------------
-exchange_tag = f"{stmt_bundle.resolved.base}.{stmt_bundle.resolved.exchange}" if stmt_bundle.resolved.exchange else stmt_bundle.resolved.base
+exchange_tag = (
+    f"{stmt_bundle.resolved.base}.{stmt_bundle.resolved.exchange}"
+    if stmt_bundle.resolved.exchange
+    else stmt_bundle.resolved.base
+)
 st.title(f"{company_title}")
 meta_parts = [f"Ticker: **{exchange_tag}**", f"Frequency: **{active_freq.title()}**"]
 if stmt_bundle.resolved.market == "india":
     meta_parts.append(f"Basis: **{stmt_bundle.basis.title()}**")
-meta_parts.append(f"Statement Unit: **{stmt_bundle.unit_label}**")
+meta_parts.append(f"Unit: **{stmt_bundle.unit_label}**")
 if stmt_bundle.sector_text:
     meta_parts.append(f"Sector: **{stmt_bundle.sector_text}**")
 st.caption(" · ".join(meta_parts))
 
 if stmt_bundle.is_financial:
     st.warning(
-        "**Financial Sector Issuer Detected (Bank / NBFC / Insurance):** Standard non-financial leverage "
-        "(Debt/Assets), cash-conversion (CFO/Net Income), and EFRIS thresholds are withheld from automated "
-        "scoring because financial institutions require a separate banking/NBFC analytical model (NIM, GNPA, CAR)."
+        "**Financial Sector Issuer Detected (Bank / NBFC / Insurance):** Non-financial EFQRS, EFSD, "
+        "leverage, cash-conversion, and deterioration screens are withheld because financial institutions "
+        "require a dedicated banking/NBFC analytical model (NIM, GNPA, CAR, credit costs)."
     )
 
 if active_quote:
@@ -209,7 +324,6 @@ if active_quote:
 else:
     st.warning("Live/delayed market quote unavailable across configured providers. See Diagnostics tab.")
 
-# Valuation highlights strip from Screener / Fincrux top ratios.
 if stmt_bundle.top_ratios:
     preferred_keys = ["Market Cap", "Stock P/E", "Book Value", "ROCE", "ROE", "High / Low", "Dividend Yield"]
     shown = [(k, stmt_bundle.top_ratios[k]) for k in preferred_keys if k in stmt_bundle.top_ratios]
@@ -219,12 +333,182 @@ if stmt_bundle.top_ratios:
             col.metric(k, v)
 
 # ------------------------------------------------------------------
+# PROPRIETARY EXECUTIVE SCORECARD (EFQRS & EFSD SIDE-BY-SIDE)
+# ------------------------------------------------------------------
+st.divider()
+efqrs = stmt_bundle.efqrs or {}
+efsd = stmt_bundle.efsd or {}
+det = stmt_bundle.deterioration or {}
+trajectories = stmt_bundle.trajectories or {}
+
+sc_cols = st.columns(3)
+with sc_cols[0]:
+    if stmt_bundle.is_financial:
+        st.metric("EFQRS · Financial Quality & Resilience", "Withheld (Fin. Sector)")
+        st.caption("Banking/NBFC scoring requires sector-specific capital & asset-quality inputs.")
+    elif efqrs.get("score") is not None:
+        st.metric("EFQRS · Financial Quality & Resilience", f"{efqrs['score']:.1f} / 100")
+        st.caption(f"**{efqrs.get('band', '')}** · Weight coverage: {efqrs.get('coverage_pct', 0):.0f}%")
+    else:
+        st.metric("EFQRS · Financial Quality & Resilience", "Insufficient data")
+        st.caption("Requires at least 2 scored components across historical statements.")
+
+with sc_cols[1]:
+    if stmt_bundle.is_financial:
+        st.metric("EFSD · Cross-Statement Divergence", "Withheld (Fin. Sector)")
+        st.caption("Non-financial cross-statement divergence is not applicable to banks/NBFCs.")
+    elif efsd.get("score") is not None:
+        z_txt = f" · Mean Z: {efsd['mean_z_score']:+.2f}" if efsd.get("mean_z_score") is not None else ""
+        st.metric("EFSD · Cross-Statement Divergence", f"{efsd['score']:.1f} / 100")
+        st.caption(f"**{efsd.get('band', '')}**{z_txt} (lower = better corroboration)")
+    else:
+        st.metric("EFSD · Cross-Statement Divergence", "Insufficient data")
+        st.caption("Requires multi-period statements (switch to Annual for full 3-statement check).")
+
+with sc_cols[2]:
+    if stmt_bundle.is_financial:
+        st.metric("Deterioration Watchlist (Y_t)", "Withheld (Fin. Sector)")
+        st.caption("Non-financial deterioration triggers withheld.")
+    elif det:
+        st.metric("Deterioration Watchlist (Y_t)", f"{det.get('trigger_count', 0)} / 5 active")
+        st.caption(f"**{det.get('watchlist_tier', '')}** · ML probability: Phase 2 (pending training panel)")
+    else:
+        st.metric("Deterioration Watchlist (Y_t)", "—")
+
+if trajectories:
+    t_cols = st.columns(4)
+    for col, key in zip(t_cols, ["Growth", "Cash Conversion", "Leverage", "Operating Margin"]):
+        t_info = trajectories.get(key, {"direction": "Insufficient data", "detail": ""})
+        col.markdown(f"**{key} Trajectory**  \n{_trajectory_badge(t_info['direction'])}")
+        if t_info.get("detail"):
+            col.caption(t_info["detail"])
+
+# ------------------------------------------------------------------
 # TABBED ANALYST WORKSPACE
 # ------------------------------------------------------------------
-tab_overview, tab_statements, tab_forensic, tab_diag = st.tabs(
-    ["📊 Overview & Assessment", "📑 Financial Statements", "🔍 Trends & Forensic Screen", "⚙️ Diagnostics & Lineage"]
-)
+tab_scores, tab_overview, tab_report, tab_statements, tab_forensic, tab_diag = st.tabs([
+    "🎯 EFQRS & EFSD Deep-Dive",
+    "📈 Market & Financial Charts",
+    "📝 Research Report",
+    "📑 Financial Statements",
+    "🔍 Ratios & Forensic Screen",
+    "⚙️ Diagnostics & Lineage",
+])
 
+# === TAB 1: EFQRS & EFSD DEEP-DIVE ===
+with tab_scores:
+    if stmt_bundle.is_financial:
+        st.info("EFQRS, EFSD, and non-financial deterioration signals are withheld for Banks, NBFCs, and Insurers.")
+    elif stmt_bundle.metrics.empty:
+        st.info("No mapped financial statements available to compute EFQRS and EFSD.")
+    else:
+        c_left, c_right = st.columns(2)
+
+        # Left column: EFQRS 5-Component Breakdown
+        with c_left:
+            st.subheader("EFQRS — Financial Quality & Resilience (0–100)")
+            st.caption("How reliably is the company converting growth, accounting profits, and capital into sustainable financial strength?")
+            comps = efqrs.get("components", [])
+            scored_comps = [c for c in comps if c.get("score") is not None]
+            if scored_comps:
+                fig_efqrs = go.Figure(go.Bar(
+                    x=[c["score"] for c in scored_comps],
+                    y=[f"{c['name']} ({int(c['weight']*100)}%)" for c in scored_comps],
+                    orientation="h",
+                    marker_color=[_score_color(c["score"], inverse=False) for c in scored_comps],
+                    text=[f"{c['score']:.1f}" for c in scored_comps],
+                    textposition="outside",
+                ))
+                fig_efqrs.update_layout(
+                    xaxis={"range": [0, 112], "title": "Component Score (0–100, higher = stronger)"},
+                    yaxis={"autorange": "reversed"},
+                    height=300,
+                    margin={"l": 10, "r": 25, "t": 10, "b": 30},
+                )
+                st.plotly_chart(fig_efqrs, use_container_width=True)
+
+            comp_rows = []
+            for c in comps:
+                comp_rows.append({
+                    "Component": c["name"],
+                    "Weight": f"{int(c['weight']*100)}%",
+                    "Score": f"{c['score']:.1f}" if c.get("score") is not None else "N/A",
+                    "Key Evidence": c.get("evidence", ""),
+                })
+            st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+            with st.expander("Inspect EFQRS submetrics & methodology"):
+                st.write(efqrs.get("note", ""))
+                st.markdown("**Formula:** `EFQRS = 0.25·GQ + 0.25·ECI + 0.20·BSR + 0.15·CER + 0.15·OC`")
+                for c in comps:
+                    st.markdown(f"**{c['name']}**")
+                    if c.get("submetrics"):
+                        st.json(c["submetrics"])
+                    else:
+                        st.caption(c.get("evidence", "Unavailable"))
+
+        # Right column: EFSD 4-Signal Cross-Statement Divergence
+        with c_right:
+            st.subheader("EFSD — Financial Signal Divergence (0–100)")
+            st.caption("How internally inconsistent do the Income Statement, Cash Flow, and Balance Sheet appear? (Higher = greater friction)")
+            sigs = efsd.get("signals", [])
+            scored_sigs = [s for s in sigs if s.get("score") is not None]
+            if scored_sigs:
+                fig_efsd = go.Figure(go.Bar(
+                    x=[s["score"] for s in scored_sigs],
+                    y=[s["name"] for s in scored_sigs],
+                    orientation="h",
+                    marker_color=[_score_color(s["score"], inverse=True) for s in scored_sigs],
+                    text=[f"{s['score']:.1f}" for s in scored_sigs],
+                    textposition="outside",
+                ))
+                fig_efsd.update_layout(
+                    xaxis={"range": [0, 112], "title": "Divergence Score (0–100, lower = better alignment)"},
+                    yaxis={"autorange": "reversed"},
+                    height=300,
+                    margin={"l": 10, "r": 25, "t": 10, "b": 30},
+                )
+                st.plotly_chart(fig_efsd, use_container_width=True)
+
+            sig_rows = []
+            for s in sigs:
+                sig_rows.append({
+                    "Divergence Signal": s["name"],
+                    "Score": f"{s['score']:.1f}" if s.get("score") is not None else "N/A",
+                    "Hist. Z": f"{s['z_score']:+.2f}" if s.get("z_score") is not None else "—",
+                    "Status": s.get("status", "Unavailable"),
+                    "Evidence": s.get("evidence", ""),
+                })
+            st.dataframe(pd.DataFrame(sig_rows), use_container_width=True, hide_index=True)
+
+            with st.expander("Inspect EFSD methodology & interpretation"):
+                st.write(efsd.get("note", ""))
+                st.markdown(
+                    "**How to read EFQRS + EFSD together:**\n"
+                    "- **High EFQRS + Low EFSD:** Strong operating quality corroborated across all three statements.\n"
+                    "- **High EFQRS + Elevated EFSD:** Strong headline numbers, but check working-capital, accrual, or debt friction.\n"
+                    "- **Low EFQRS + Elevated EFSD:** Weak fundamentals compounded by cross-statement inconsistencies — high research priority."
+                )
+
+        # Financial Deterioration Event Audit & Phase-2 Readiness
+        st.divider()
+        st.subheader("Financial Deterioration Event Monitor (Target Definition Y_t)")
+        st.caption(det.get("model_status", ""))
+        d_col1, d_col2 = st.columns([1, 2])
+        with d_col1:
+            st.markdown(f"**Latest Period Status:** {det.get('watchlist_tier', 'N/A')} ({det.get('trigger_count', 0)}/5 conditions active)")
+            if det.get("latest_triggers"):
+                for trig in det["latest_triggers"]:
+                    st.error(f"**{trig['Condition']}:** {trig['Observed']}")
+            else:
+                st.success("Zero deterioration conditions triggered in the latest reporting period.")
+        with d_col2:
+            hist_ev = det.get("historical_events")
+            if isinstance(hist_ev, pd.DataFrame) and not hist_ev.empty:
+                st.markdown("**Historical Deterioration Event Log (`Y_t = 1` when ≥ 2 conditions fire)**")
+                st.dataframe(hist_ev, use_container_width=True, hide_index=True)
+
+# === TAB 2: MARKET & FINANCIAL CHARTS ===
 with tab_overview:
     if not quote_bundle.price_history.empty and "Close" in quote_bundle.price_history.columns:
         st.subheader("1-Year Price History")
@@ -243,21 +527,22 @@ with tab_overview:
 
     metrics = stmt_bundle.metrics
     if not metrics.empty:
-        st.subheader("Fundamental Snapshot")
         latest = metrics.iloc[-1]
         k_cols = st.columns(5)
         k_cols[0].metric("Latest Revenue", _format_metric_value(latest.get("Revenue"), "num", stmt_bundle.unit_label))
         k_cols[1].metric("Latest Net Income", _format_metric_value(latest.get("Net income"), "num", stmt_bundle.unit_label))
-        k_cols[2].metric("Net Margin", _format_metric_value(latest.get("Net margin %"), "pct"))
-        k_cols[3].metric("CFO / Net Income", "N/A (Fin.)" if stmt_bundle.is_financial else _format_metric_value(latest.get("CFO / Net income"), "ratio"))
-        score_val = None if stmt_bundle.is_financial else stmt_bundle.signal.get("score")
-        k_cols[4].metric("EFRIS Signal", f"{score_val:.1f} / 100" if score_val is not None else "Withheld" if stmt_bundle.is_financial else "—")
+        k_cols[2].metric("Operating Margin", _format_metric_value(latest.get("Operating margin %"), "pct"))
+        k_cols[3].metric("Net Margin", _format_metric_value(latest.get("Net margin %"), "pct"))
+        k_cols[4].metric(
+            "Cumulative CFO / NI",
+            "N/A (Fin.)" if stmt_bundle.is_financial else _format_metric_value(latest.get("Cumulative CFO / NI"), "ratio"),
+        )
 
-        # Visual Financial Trends (Revenue, Net Profit & Operating Margin)
         chart_df = metrics.dropna(subset=["Period"]).copy()
         chart_df["Label"] = pd.to_datetime(chart_df["Period"]).dt.strftime("%b %Y")
+
         if chart_df["Revenue"].notna().any() or chart_df["Net income"].notna().any():
-            st.subheader("Revenue, Net Profit & Margin Trend")
+            st.subheader("Revenue, Net Income & Operating Margin Trend")
             fig_fin = make_subplots(specs=[[{"secondary_y": True}]])
             if chart_df["Revenue"].notna().any():
                 fig_fin.add_trace(
@@ -279,32 +564,63 @@ with tab_overview:
             fig_fin.update_yaxes(title_text="Margin (%)", secondary_y=True)
             st.plotly_chart(fig_fin, use_container_width=True)
 
-        # Analyst Assessment
-        analysis = stmt_bundle.analysis
-        if analysis:
-            st.subheader("Analyst Assessment")
-            st.markdown(f"**{analysis.get('headline', '')}** — *{analysis.get('stance', '')}*")
-            st.write(analysis.get("summary", ""))
-            col_pos, col_con = st.columns(2)
-            with col_pos:
-                st.markdown("**Positive signals**")
-                for item in analysis.get("positives", []):
-                    st.write(f"• {item}")
-            with col_con:
-                st.markdown("**Concerns & limitations**")
-                for item in analysis.get("concerns", []):
-                    st.write(f"• {item}")
-            if analysis.get("recommendations"):
-                st.markdown("**Recommended analyst follow-up**")
-                for item in analysis["recommendations"]:
-                    st.write(f"• {item}")
-            with st.expander("EFRIS signal methodology"):
-                st.write(stmt_bundle.signal.get("note", ""))
-                if stmt_bundle.signal.get("components") and not stmt_bundle.is_financial:
-                    st.json(stmt_bundle.signal["components"])
+        if not stmt_bundle.is_financial and chart_df["Operating cash flow"].notna().any() and chart_df["Net income"].notna().any():
+            st.subheader("Earnings vs Operating Cash Flow Corroboration")
+            fig_cf = make_subplots(specs=[[{"secondary_y": True}]])
+            fig_cf.add_trace(
+                go.Bar(x=chart_df["Label"], y=chart_df["Net income"], name=f"Net Income ({stmt_bundle.unit_label})"),
+                secondary_y=False,
+            )
+            fig_cf.add_trace(
+                go.Bar(x=chart_df["Label"], y=chart_df["Operating cash flow"], name=f"Operating Cash Flow ({stmt_bundle.unit_label})"),
+                secondary_y=False,
+            )
+            if chart_df["CFO / Net income"].notna().any():
+                fig_cf.add_trace(
+                    go.Scatter(x=chart_df["Label"], y=chart_df["CFO / Net income"], name="CFO / Net Income (x)", mode="lines+markers"),
+                    secondary_y=True,
+                )
+            fig_cf.update_layout(barmode="group", height=320, margin={"l": 10, "r": 10, "t": 20, "b": 10}, hovermode="x unified")
+            fig_cf.update_yaxes(title_text=stmt_bundle.unit_label, secondary_y=False)
+            fig_cf.update_yaxes(title_text="CFO / NI (x)", secondary_y=True)
+            st.plotly_chart(fig_cf, use_container_width=True)
     else:
-        st.info("No canonical financial metrics could be computed for this ticker. Check the Financial Statements and Diagnostics tabs.")
+        st.info("No canonical financial metrics available to chart.")
 
+# === TAB 3: RESEARCH REPORT ===
+with tab_report:
+    analysis = stmt_bundle.analysis
+    if analysis:
+        st.subheader(analysis.get("headline", "Analyst Research Assessment"))
+        st.caption(f"Stance: **{analysis.get('stance', '')}** · Latest Period: **{analysis.get('period', '')}**")
+        st.write(analysis.get("summary", ""))
+
+        col_pos, col_con = st.columns(2)
+        with col_pos:
+            st.markdown("### Positive Signals")
+            for item in analysis.get("positives", []):
+                st.write(f"• {item}")
+        with col_con:
+            st.markdown("### Concerns & Limitations")
+            for item in analysis.get("concerns", []):
+                st.write(f"• {item}")
+
+        if analysis.get("recommendations"):
+            st.markdown("### Recommended Analyst Investigation")
+            for item in analysis["recommendations"]:
+                st.write(f"• {item}")
+
+        report_md = _build_markdown_report(company_title, exchange_tag, stmt_bundle, active_quote, quote_provider)
+        st.download_button(
+            label="Download EquityLens Research Report (.md)",
+            data=report_md.encode("utf-8"),
+            file_name=f"{stmt_bundle.resolved.base}_equitylens_report_{active_freq}.md",
+            mime="text/markdown",
+        )
+    else:
+        st.info("Research assessment unavailable without mapped financial statements.")
+
+# === TAB 4: FINANCIAL STATEMENTS ===
 with tab_statements:
     stmt_titles = {
         "income": "Quarterly Results" if active_freq == "quarterly" else "Profit & Loss Statement",
@@ -322,10 +638,9 @@ with tab_statements:
         df_raw = stmt_bundle.raw_tables.get(skey)
         if df_raw is not None and not df_raw.empty:
             st.dataframe(df_raw, use_container_width=True, hide_index=True)
-            csv_bytes = df_raw.to_csv(index=False).encode("utf-8")
             st.download_button(
                 label=f"Download {stmt_titles[skey]} (CSV)",
-                data=csv_bytes,
+                data=df_raw.to_csv(index=False).encode("utf-8"),
                 file_name=f"{stmt_bundle.resolved.base}_{skey}_{active_freq}.csv",
                 mime="text/csv",
                 key=f"dl_{skey}",
@@ -333,24 +648,28 @@ with tab_statements:
         else:
             st.warning(f"{stmt_titles[skey]} unavailable from the configured providers for {exchange_tag}.")
 
+# === TAB 5: RATIOS & FORENSIC SCREEN ===
 with tab_forensic:
     metrics = stmt_bundle.metrics
     if not metrics.empty:
-        st.subheader(f"Historical Ratio & Financial Trend Table ({stmt_bundle.unit_label})")
+        st.subheader(f"Historical Ratio & EFQRS/EFSD Driver Table ({stmt_bundle.unit_label})")
         display_cols = [
             c for c in [
-                "Period", "Revenue", "Revenue growth %", "Operating income", "Operating margin %",
-                "Net income", "Net income growth %", "Net margin %", "Total assets", "Total equity",
-                "Total debt", "Operating cash flow", "Free cash flow", "CFO / Net income",
-                "Debt / Assets %", "Debt / Equity", "Interest coverage", "Current ratio",
-                "ROE (ending equity) %", "ROA (ending assets) %",
+                "Period", "Revenue", "Revenue growth %", "Operating income", "Operating income growth %",
+                "Operating margin %", "Net income", "Net income growth %", "Net margin %",
+                "Operating cash flow", "CFO growth %", "CFO / Net income", "Cumulative CFO / NI",
+                "CFO / Revenue %", "Free cash flow", "FCF / Net income", "Revenue-CFO Divergence (pp)",
+                "Total assets", "Asset growth %", "Total equity", "Reserves growth %",
+                "Total debt", "Debt growth %", "Debt / Assets %", "Debt / Equity",
+                "Interest coverage", "Current ratio", "ROE (ending equity) %", "ROA (ending assets) %",
+                "Incremental NI / Incremental Assets",
             ] if c in metrics.columns
         ]
         show_df = metrics[display_cols].copy()
         show_df["Period"] = pd.to_datetime(show_df["Period"]).dt.strftime("%Y-%m-%d")
         st.dataframe(show_df, use_container_width=True, hide_index=True)
         st.download_button(
-            "Download Calculated Metrics (CSV)",
+            "Download Calculated Metrics & Drivers (CSV)",
             data=show_df.to_csv(index=False).encode("utf-8"),
             file_name=f"{stmt_bundle.resolved.base}_metrics_{active_freq}.csv",
             mime="text/csv",
@@ -372,6 +691,7 @@ with tab_forensic:
     else:
         st.info("Forensic screening requires at least one mapped financial statement.")
 
+# === TAB 6: DIAGNOSTICS & LINEAGE ===
 with tab_diag:
     st.subheader("Provider Attribution")
     attr_rows = [
@@ -390,16 +710,12 @@ with tab_diag:
     else:
         st.success("Primary providers succeeded with zero fallback errors.")
 
-    with st.expander("Free-tier coverage notes & disclaimer"):
+    with st.expander("Architecture, model roadmap & disclaimer"):
         st.markdown(
             """
-            - **Indian Equities (NSE/BSE):** Quotes and 1Y charts come from **Yahoo Finance** (`.NS` / `.BO`, no API key required).
-              Statements come primarily from **Screener.in** (public Ind AS tables in ₹ Crore, no API key required), with automatic
-              fallbacks to **Fincrux** (cached 24h to preserve the 5 calls/day Hobby limit), **Yahoo Finance (`yfinance`)**, **FMP**, and **Finnhub**.
-            - **US / Global Equities:** Quotes come from **Finnhub → FMP → Yahoo Finance**; statements come from **FMP → Yahoo Finance → Finnhub**.
-            - **Free-Tier API Constraints:** FMP Basic and Finnhub Free plans primarily cover US tickers and restrict Indian NSE/BSE
-              fundamental statements (returning HTTP 402/403). EquityLens handles those responses gracefully without crashing.
-            - **Research Disclaimer:** Forensic alerts, Isolation Forest anomalies, and the EFRIS prototype score are first-pass
-              research triage signals—not findings of fraud, credit ratings, or investment advice. Verify material figures against official filings.
+            - **Analytical Architecture:** Raw Statements & Market Prices → Normalization → Conventional Ratios & Growth Series → Historical Trends & Volatility → **EFQRS (Quality & Resilience)** + **EFSD (Cross-Statement Divergence)** → Research Report & Deterioration Event Monitor.
+            - **Phase 2 Roadmap (Supervised Deterioration Model):** Genuine out-of-sample financial deterioration probabilities require a multi-company, point-in-time historical panel dataset with sector labels and verified forward outcomes ($Y_{t+1}$). EquityLens deliberately withholds ML probability outputs until trained and calibrated, reporting transparent rule-based deterioration triggers today.
+            - **Disclaimer:** EFQRS, EFSD, forensic alerts, and Isolation Forest flags are research-triage signals—not credit ratings, findings of fraud, or investment recommendations. Verify material figures against official exchange filings.
             """
         )
+
