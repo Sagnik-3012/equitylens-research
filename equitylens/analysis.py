@@ -32,7 +32,7 @@ ALIASES: dict[str, list[str]] = {
     "EPS": ["eps", "eps in rs", "earnings per share", "basic earnings per share", "basic eps", "diluted eps"],
     "Total assets": ["total assets", "total liabilities"],
     "Equity capital": ["equity capital", "share capital", "paid up equity capital"],
-    "Reserves": ["reserves", "reserves and surplus", "other equity"],
+    "Reserves": ["reserves", "reserves and surplus", "other equity", "retained earnings"],
     "Total equity": [
         "total equity", "total shareholders equity", "total stockholders equity",
         "stockholders equity", "common stock equity", "shareholders funds",
@@ -186,6 +186,15 @@ def canonicalize(statements: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return out
 
 
+def _safe_growth(series: pd.Series, lag: int) -> pd.Series:
+    """Compute YoY growth (%) safely, avoiding sign-flip distortion when prior value <= 0."""
+    prev = series.shift(lag)
+    return pd.Series(
+        np.where((prev.notna()) & (series.notna()) & (prev > 0), (series - prev) / prev * 100.0, np.nan),
+        index=series.index,
+    )
+
+
 def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.DataFrame:
     if frame.empty:
         return frame.copy()
@@ -193,7 +202,7 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
     fields = [
         "Revenue", "Total expenses", "Operating income", "Operating margin %", "Other income",
         "Finance costs", "Depreciation", "Profit before tax", "Net income", "Total assets",
-        "Total equity", "Total debt", "Current assets", "Current liabilities", "Cash",
+        "Reserves", "Total equity", "Total debt", "Current assets", "Current liabilities", "Cash",
         "Receivables", "Inventory", "Trade payables", "Operating cash flow", "Investing cash flow",
         "Financing cash flow", "Net cash flow", "Free cash flow", "Capital expenditure",
     ]
@@ -202,19 +211,27 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
             out[col] = np.nan
 
     lag = 4 if frequency.lower() == "quarterly" else 1
+
+    # Core YoY growth series (positive-base guarded for clean interpretation)
     out["Revenue growth %"] = out["Revenue"].pct_change(periods=lag, fill_method=None) * 100
-    out["Net income growth %"] = out["Net income"].pct_change(periods=lag, fill_method=None) * 100
+    out["Operating income growth %"] = _safe_growth(out["Operating income"], lag)
+    out["Net income growth %"] = _safe_growth(out["Net income"], lag)
     out["Expense growth %"] = out["Total expenses"].pct_change(periods=lag, fill_method=None) * 100
+    out["CFO growth %"] = _safe_growth(out["Operating cash flow"], lag)
+    out["Asset growth %"] = _safe_growth(out["Total assets"], lag)
+    out["Reserves growth %"] = _safe_growth(out["Reserves"], lag)
+    out["Debt growth %"] = _safe_growth(out["Total debt"], lag)
+
+    # Profitability & margins
     out["Net margin %"] = np.where(out["Revenue"] != 0, out["Net income"] / out["Revenue"] * 100, np.nan)
     calculated_opm = np.where(out["Revenue"] != 0, out["Operating income"] / out["Revenue"] * 100, np.nan)
     out["Operating margin calculated %"] = calculated_opm
     out["Operating margin %"] = out["Operating margin %"].combine_first(out["Operating margin calculated %"])
     out["PBT margin %"] = np.where(out["Revenue"] != 0, out["Profit before tax"] / out["Revenue"] * 100, np.nan)
+
+    # Coverage, leverage & liquidity
     out["Interest coverage"] = np.where(
         out["Finance costs"] > 0, out["Operating income"] / out["Finance costs"], np.nan
-    )
-    out["CFO / Net income"] = np.where(
-        out["Net income"] != 0, out["Operating cash flow"] / out["Net income"], np.nan
     )
     out["Debt / Assets %"] = np.where(
         out["Total assets"] > 0, out["Total debt"] / out["Total assets"] * 100, np.nan
@@ -225,20 +242,60 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
     out["Current ratio"] = np.where(
         out["Current liabilities"] > 0, out["Current assets"] / out["Current liabilities"], np.nan
     )
+    out["Cash / Debt"] = np.where(
+        out["Total debt"] > 0, out["Cash"] / out["Total debt"], np.nan
+    )
+
+    # Cash conversion & Free Cash Flow
+    out["CFO / Net income"] = np.where(
+        out["Net income"] != 0, out["Operating cash flow"] / out["Net income"], np.nan
+    )
+    out["CFO / Revenue %"] = np.where(
+        out["Revenue"] != 0, out["Operating cash flow"] / out["Revenue"] * 100, np.nan
+    )
+    capex = out["Capital expenditure"].abs()
+    derived_fcf = out["Operating cash flow"] - capex
+    out["Free cash flow"] = out["Free cash flow"].combine_first(derived_fcf)
+    out["FCF / Net income"] = np.where(
+        out["Net income"] > 0, out["Free cash flow"] / out["Net income"], np.nan
+    )
+
+    # Multi-period cumulative Earnings-to-Cash Integrity (rolling 3-5 periods)
+    window = 5 if frequency.lower() == "annual" else 8
+    min_win = 3 if frequency.lower() == "annual" else 4
+    roll_cfo = out["Operating cash flow"].rolling(window=window, min_periods=min_win).sum()
+    roll_ni = out["Net income"].rolling(window=window, min_periods=min_win).sum()
+    out["Cumulative CFO / NI"] = np.where(roll_ni > 0, roll_cfo / roll_ni, np.nan)
+
+    # Returns & Capital Efficiency
     out["ROE (ending equity) %"] = np.where(
         out["Total equity"] > 0, out["Net income"] / out["Total equity"] * 100, np.nan
     )
     out["ROA (ending assets) %"] = np.where(
         out["Total assets"] > 0, out["Net income"] / out["Total assets"] * 100, np.nan
     )
+
+    # Incremental earnings per incremental assets (CER_growth = dNI / dAssets) with strict denominator guardrail
+    d_ni = out["Net income"] - out["Net income"].shift(lag)
+    d_assets = out["Total assets"] - out["Total assets"].shift(lag)
+    prev_assets = out["Total assets"].shift(lag)
+    valid_cer_denom = (
+        d_assets.notna()
+        & prev_assets.notna()
+        & (prev_assets > 0)
+        & (d_assets > 0.02 * prev_assets)
+    )
+    out["Incremental NI / Incremental Assets"] = np.where(valid_cer_denom, d_ni / d_assets, np.nan)
+
+    # Growth & working-capital divergence trackers
     out["Receivables growth %"] = out["Receivables"].pct_change(periods=lag, fill_method=None) * 100
     out["Receivables minus revenue growth (pp)"] = out["Receivables growth %"] - out["Revenue growth %"]
-    capex = out["Capital expenditure"].abs()
-    derived_fcf = out["Operating cash flow"] - capex
-    out["Free cash flow"] = out["Free cash flow"].combine_first(derived_fcf)
-    out["CFO / Revenue %"] = np.where(
-        out["Revenue"] != 0, out["Operating cash flow"] / out["Revenue"] * 100, np.nan
+    out["Revenue-CFO Divergence (pp)"] = np.where(
+        out["Revenue growth %"].notna() & out["CFO growth %"].notna(),
+        np.maximum(0.0, out["Revenue growth %"] - out["CFO growth %"]),
+        np.nan,
     )
+
     out.replace([np.inf, -np.inf], np.nan, inplace=True)
     return out
 
@@ -255,6 +312,11 @@ def research_alerts(metrics: pd.DataFrame) -> list[dict[str, str]]:
         alerts.append({"Severity": "Review", "Signal": "Weak cash conversion",
                        "Evidence": f"CFO / net income is {cfo_ni:.2f}x.",
                        "Follow-up": "Reconcile profit to operating cash flow; inspect receivables, inventory and working-capital movements."})
+    cum_cfo_ni = row.get("Cumulative CFO / NI")
+    if pd.notna(cum_cfo_ni) and cum_cfo_ni < 0.75:
+        alerts.append({"Severity": "Review", "Signal": "Persistently weak multi-year cash conversion",
+                       "Evidence": f"Multi-period cumulative CFO / Net Income is {cum_cfo_ni:.2f}x.",
+                       "Follow-up": "Assess whether recurring accruals or working-capital absorption are eroding cash earnings."})
     debt_assets = row.get("Debt / Assets %")
     if pd.notna(debt_assets) and debt_assets > 40:
         alerts.append({"Severity": "Review", "Signal": "Elevated balance-sheet leverage",
@@ -265,6 +327,11 @@ def research_alerts(metrics: pd.DataFrame) -> list[dict[str, str]]:
         alerts.append({"Severity": "Review", "Signal": "Receivables outpacing revenue",
                        "Evidence": f"Receivables growth exceeds revenue growth by {rec_gap:.1f} percentage points.",
                        "Follow-up": "Review receivable ageing, collection trends, contract assets and revenue-recognition policies."})
+    rev_cfo_div = row.get("Revenue-CFO Divergence (pp)")
+    if pd.notna(rev_cfo_div) and rev_cfo_div > 20:
+        alerts.append({"Severity": "Watch", "Signal": "Revenue growth outpacing CFO growth",
+                       "Evidence": f"Revenue growth exceeds CFO growth by {rev_cfo_div:.1f} percentage points.",
+                       "Follow-up": "Check whether topline expansion is funded by credit extension, inventory build, or margin dilution."})
     rg, ng = row.get("Revenue growth %"), row.get("Net income growth %")
     if pd.notna(rg) and pd.notna(ng) and ng < 0 < rg:
         alerts.append({"Severity": "Watch", "Signal": "Profit declining despite revenue growth",
@@ -296,8 +363,11 @@ def build_research_analysis(
     frequency: str = "annual",
     unit_label: str = "₹ crore",
     source_label: str = "configured providers",
+    efqrs: dict[str, Any] | None = None,
+    efsd: dict[str, Any] | None = None,
+    trajectories: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Create evidence-led analyst commentary, stance and follow-up actions."""
+    """Create evidence-led analyst commentary integrating EFQRS, EFSD and trajectories."""
     if metrics.empty:
         return {
             "stance": "Insufficient data", "headline": "Financial analysis unavailable",
@@ -320,8 +390,8 @@ def build_research_analysis(
     revenue, profit = val("Revenue"), val("Net income")
     rg, ng = val("Revenue growth %"), val("Net income growth %")
     opm, nm = val("Operating margin %"), val("Net margin %")
-    cfo_ni, debt_assets = val("CFO / Net income"), val("Debt / Assets %")
-    interest_cov = val("Interest coverage")
+    cfo_ni, cum_cfo_ni = val("CFO / Net income"), val("Cumulative CFO / NI")
+    debt_assets, interest_cov = val("Debt / Assets %"), val("Interest coverage")
 
     if revenue is not None:
         positives.append(f"Latest reported revenue is {_format_amount(revenue, unit_label)} for the {period_type} ended {date_text}.")
@@ -341,12 +411,31 @@ def build_research_analysis(
             positives.append(f"Operating margin is {opm:.1f}% in the latest available period.")
     if nm is not None:
         positives.append(f"Net margin is {nm:.1f}%.")
-    if cfo_ni is not None:
+    if cum_cfo_ni is not None:
+        (positives if cum_cfo_ni >= 0.85 else concerns).append(
+            f"Multi-period cumulative cash conversion (ΣCFO / ΣNet Income) is {cum_cfo_ni:.2f}x."
+        )
+    elif cfo_ni is not None:
         (positives if cfo_ni >= 0.8 else concerns).append(f"Operating cash flow converts net profit at {cfo_ni:.2f}x.")
     if debt_assets is not None:
         (positives if debt_assets <= 40 else concerns).append(f"Debt represents {debt_assets:.1f}% of total assets.")
     if interest_cov is not None:
         (positives if interest_cov >= 2 else concerns).append(f"Operating-profit interest coverage is {interest_cov:.2f}x.")
+
+    # Integrate proprietary EFQRS & EFSD findings into the narrative report
+    if efqrs and efqrs.get("score") is not None:
+        s_val = efqrs["score"]
+        s_band = efqrs.get("band", "")
+        target = positives if s_val >= 65 else concerns if s_val < 50 else positives
+        target.append(f"EFQRS scores {s_val:.1f}/100 ({s_band}), reflecting multi-statement financial quality and resilience.")
+    if efsd and efsd.get("score") is not None:
+        d_val = efsd["score"]
+        d_band = efsd.get("band", "")
+        if d_val >= 50:
+            concerns.append(f"EFSD flags {d_val:.1f}/100 ({d_band}), indicating notable cross-statement friction.")
+            actions.append("Reconcile the highest-scoring EFSD divergence signals directly against management commentary and footnotes.")
+        else:
+            positives.append(f"EFSD is {d_val:.1f}/100 ({d_band}), suggesting income, balance-sheet and cash-flow statements broadly corroborate.")
 
     if revenue is None:
         concerns.append("Revenue was not mapped; growth and margin interpretation is incomplete.")
@@ -370,12 +459,16 @@ def build_research_analysis(
         actions.append("Compare the latest results with peer companies and verify material changes against original exchange filings.")
 
     alerts = research_alerts(metrics)
-    if any(a["Severity"] == "Review" for a in alerts):
+    high_efsd = bool(efsd and efsd.get("score") is not None and efsd["score"] >= 50)
+    low_efqrs = bool(efqrs and efqrs.get("score") is not None and efqrs["score"] < 50)
+    strong_efqrs = bool(efqrs and efqrs.get("score") is not None and efqrs["score"] >= 65)
+
+    if any(a["Severity"] == "Review" for a in alerts) or high_efsd or low_efqrs:
         stance = "Cautious research stance"
-        headline = f"{company_name}: financial signals require closer review"
-    elif len(positives) >= 3 and len(concerns) <= 1:
+        headline = f"{company_name}: financial quality or cross-statement signals require closer review"
+    elif (strong_efqrs and not high_efsd) or (len(positives) >= 3 and len(concerns) <= 1):
         stance = "Favourable operating signals"
-        headline = f"{company_name}: available operating indicators are broadly positive"
+        headline = f"{company_name}: financial quality and cross-statement corroboration are broadly positive"
     elif len(positives) or len(concerns):
         stance = "Mixed / balanced research stance"
         headline = f"{company_name}: performance is mixed across available indicators"
@@ -383,10 +476,15 @@ def build_research_analysis(
         stance = "Insufficient data"
         headline = f"{company_name}: insufficient evidence for a research stance"
 
+    traj_note = ""
+    if trajectories:
+        parts = [f"{k}: {v.get('direction', 'N/A')}" for k, v in trajectories.items()]
+        traj_note = " Key trajectories — " + "; ".join(parts) + "."
+
     summary = (
-        f"This assessment uses the latest mapped {frequency.lower()} observation dated {date_text}. "
-        f"It is based only on values returned by {source_label} (normalised to {unit_label}) and ratios derived from those values. "
-        "It is a research-screening view, not a target price or investment recommendation."
+        f"This assessment uses the latest mapped {frequency.lower()} observation dated {date_text} "
+        f"from {source_label} (normalised to {unit_label}).{traj_note} "
+        "It is a first-pass research-screening view based on heuristic quality/divergence metrics—not a target price, credit rating, or investment recommendation."
     )
     return {
         "stance": stance, "headline": headline, "summary": summary,
@@ -424,6 +522,7 @@ def ml_anomaly_screen(metrics: pd.DataFrame) -> tuple[pd.DataFrame, str]:
 
 
 def equitylens_resilience_signal(metrics: pd.DataFrame) -> dict[str, Any]:
+    """Legacy compact 4-factor EFRIS prototype retained for backward compatibility."""
     if metrics.empty:
         return {"score": None, "components": {}, "note": "No financial periods available."}
     row = metrics.iloc[-1]
@@ -448,10 +547,9 @@ def equitylens_resilience_signal(metrics: pd.DataFrame) -> dict[str, Any]:
         components["Margin trend"] = 25.0 if delta >= 2 else 20.0 if delta >= 0 else 12.0 if delta >= -2 else 5.0
     score = round(sum(components.values()) / len(components) * 4, 1) if len(components) >= 2 else None
     note = (
-        "Experimental 0–100 screening signal, equal-weighted across available growth, cash-conversion, "
-        "leverage and margin components. It is not sector-adjusted, a credit rating, an investment "
-        "recommendation or a fraud determination."
+        "Legacy 0–100 screening signal superseded by EFQRS (5-component quality & resilience) and EFSD (cross-statement divergence)."
     )
     if len(components) < 2:
         note = "Insufficient input coverage to calculate the signal. At least two components are required."
     return {"score": score, "components": components, "note": note}
+
