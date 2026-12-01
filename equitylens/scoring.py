@@ -7,9 +7,11 @@ Implements:
      EFSD  = sum(w_i * D_i) across Growth-Cash, Profit-Cash, Asset-Earnings, Debt-Performance
 3. Directional Trajectories (Improving / Stable / Weakening):
      Growth, Cash Conversion, Leverage, Operating Margin
-4. Financial Deterioration Event Definition (Y_t in {0, 1} historical audit & Phase-2 ML readiness):
-     Transparent rule-based evaluation of the 5 deterioration conditions without fabricating
-     untrained/uncalibrated ML probabilities.
+4. Financial Deterioration Event Definition (Y_t in {0, 1} historical audit & Phase-2 ML readiness).
+
+All lookups are period-resilient: if one statement has a slightly newer or lagged period
+than another, every component and trajectory evaluates from the latest valid non-null
+observations rather than failing on trailing NaN cells.
 """
 from __future__ import annotations
 
@@ -42,6 +44,26 @@ def _piecewise(val: float | None, points: list[tuple[float, float]]) -> float | 
 def _val(row: pd.Series, col: str) -> float | None:
     v = row.get(col)
     return None if v is None or pd.isna(v) else float(v)
+
+
+def _last_valid(metrics: pd.DataFrame, col: str) -> float | None:
+    """Return the latest non-null numeric value of `col` in `metrics`."""
+    if col not in metrics.columns:
+        return None
+    s = pd.to_numeric(metrics[col], errors="coerce").dropna()
+    return None if s.empty else float(s.iloc[-1])
+
+
+def _last_two_valid(metrics: pd.DataFrame, col: str) -> tuple[float | None, float | None]:
+    """Return (latest, previous) non-null numeric values of `col` in `metrics`."""
+    if col not in metrics.columns:
+        return None, None
+    s = pd.to_numeric(metrics[col], errors="coerce").dropna()
+    if len(s) >= 2:
+        return float(s.iloc[-1]), float(s.iloc[-2])
+    if len(s) == 1:
+        return float(s.iloc[-1]), None
+    return None, None
 
 
 def _weighted_avg(items: list[tuple[float | None, float]]) -> float | None:
@@ -109,21 +131,12 @@ def _divergence_status(score: float | None) -> str:
 # ======================================================================
 
 def _score_growth_quality(metrics: pd.DataFrame) -> dict[str, Any]:
-    """Component A: Growth Quality (GQ — 25%).
+    """Component A: Growth Quality (GQ — 25%)."""
+    g_rev, prev_rev = _last_two_valid(metrics, "Revenue growth %")
+    g_op, prev_op = _last_two_valid(metrics, "Operating income growth %")
+    g_ni = _last_valid(metrics, "Net income growth %")
+    g_cfo = _last_valid(metrics, "CFO growth %")
 
-    Combines growth magnitude (Revenue, Operating Profit, Net Income, CFO),
-    direction (acceleration vs prior period), and coherence via the divergence
-    penalty D_g = max(0, g_Revenue - g_CFO) (and revenue-vs-operating-profit spread).
-    """
-    row = metrics.iloc[-1]
-    prev = metrics.iloc[-2] if len(metrics) >= 2 else None
-
-    g_rev = _val(row, "Revenue growth %")
-    g_op = _val(row, "Operating income growth %")
-    g_ni = _val(row, "Net income growth %")
-    g_cfo = _val(row, "CFO growth %")
-
-    # Map growth percentages smoothly to 0-100 (rewarding sustainable double-digit progress without extreme saturation).
     growth_curve = [(-25.0, 5.0), (-10.0, 22.0), (0.0, 45.0), (8.0, 68.0), (15.0, 84.0), (25.0, 95.0), (40.0, 100.0)]
     s_rev = _piecewise(g_rev, growth_curve)
     s_op = _piecewise(g_op, growth_curve)
@@ -144,7 +157,6 @@ def _score_growth_quality(metrics: pd.DataFrame) -> dict[str, Any]:
     penalty = 0.0
     z_dg = None
     if d_rev_cfo is not None:
-        # Smooth penalty up to 24 pts for large revenue-over-CFO divergence
         abs_pen = min(24.0, (d_rev_cfo / 50.0) * 24.0)
         z_dg = _historical_z(metrics.get("Revenue-CFO Divergence (pp)", pd.Series(dtype=float)), d_rev_cfo)
         z_pen = min(8.0, max(0.0, z_dg * 4.0)) if z_dg is not None else 0.0
@@ -152,19 +164,15 @@ def _score_growth_quality(metrics: pd.DataFrame) -> dict[str, Any]:
     if d_rev_op is not None and d_rev_op > 5.0:
         penalty += min(10.0, ((d_rev_op - 5.0) / 30.0) * 10.0)
 
-    # Direction adjustment: reward improving growth trajectory slightly, trim decelerating growth.
+    # Direction adjustment using latest two valid growth rates
     dir_adj = 0.0
-    if prev is not None:
-        prev_rev = _val(prev, "Revenue growth %")
-        prev_op = _val(prev, "Operating income growth %")
-        deltas = []
-        if g_rev is not None and prev_rev is not None:
-            deltas.append(g_rev - prev_rev)
-        if g_op is not None and prev_op is not None:
-            deltas.append(g_op - prev_op)
-        if deltas:
-            avg_delta = float(np.mean(deltas))
-            dir_adj = float(np.clip(avg_delta * 0.25, -5.0, 5.0))
+    deltas = []
+    if g_rev is not None and prev_rev is not None:
+        deltas.append(g_rev - prev_rev)
+    if g_op is not None and prev_op is not None:
+        deltas.append(g_op - prev_op)
+    if deltas:
+        dir_adj = float(np.clip(float(np.mean(deltas)) * 0.25, -5.0, 5.0))
 
     final_score = round(_clamp(base_score - penalty + dir_adj), 1)
 
@@ -199,38 +207,34 @@ def _score_growth_quality(metrics: pd.DataFrame) -> dict[str, Any]:
 
 
 def _score_earnings_cash_integrity(metrics: pd.DataFrame, frequency: str) -> dict[str, Any]:
-    """Component B: Earnings-to-Cash Integrity (ECI — 25%).
+    """Component B: Earnings-to-Cash Integrity (ECI — 25%)."""
+    cfo_ni = _last_valid(metrics, "CFO / Net income")
+    cfo_rev = _last_valid(metrics, "CFO / Revenue %")
+    fcf_ni = _last_valid(metrics, "FCF / Net income")
 
-    Prioritizes multi-period cumulative cash conversion (sum CFO / sum Net Income over
-    latest 3-5 periods) alongside latest CFO/NI, CFO/Revenue, and FCF/Net Income.
-    """
-    row = metrics.iloc[-1]
-    cfo_ni = _val(row, "CFO / Net income")
-    cfo_rev = _val(row, "CFO / Revenue %")
-    fcf_ni = _val(row, "FCF / Net income")
-    latest_ni = _val(row, "Net income")
-    latest_cfo = _val(row, "Operating cash flow")
+    # Latest aligned pair of CFO & Net Income
+    pairs = metrics[["Operating cash flow", "Net income"]].dropna()
+    latest_cfo = float(pairs["Operating cash flow"].iloc[-1]) if not pairs.empty else None
+    latest_ni = float(pairs["Net income"].iloc[-1]) if not pairs.empty else None
 
-    # Compute 3-5 period cumulative ECI directly on available recent non-null pairs.
     win = 5 if frequency.lower() == "annual" else 8
-    pairs = metrics[["Operating cash flow", "Net income"]].dropna().tail(win)
-    n_pairs = len(pairs)
-    sum_cfo = float(pairs["Operating cash flow"].sum()) if n_pairs >= 2 else None
-    sum_ni = float(pairs["Net income"].sum()) if n_pairs >= 2 else None
+    recent_pairs = pairs.tail(win)
+    n_pairs = len(recent_pairs)
+    sum_cfo = float(recent_pairs["Operating cash flow"].sum()) if n_pairs >= 2 else None
+    sum_ni = float(recent_pairs["Net income"].sum()) if n_pairs >= 2 else None
 
     eci_multi: float | None = None
     if sum_cfo is not None and sum_ni is not None:
         if sum_ni > 0:
             eci_multi = sum_cfo / sum_ni
         elif sum_ni <= 0 and sum_cfo <= 0:
-            eci_multi = -1.0  # Cumulative losses AND cash burn
+            eci_multi = -1.0
 
-    # Handle loss-making latest year gracefully
     if latest_ni is not None and latest_ni <= 0:
         if latest_cfo is not None and latest_cfo > 0:
-            s_latest_eci = 55.0  # Positive cash flow despite accounting loss
+            s_latest_eci = 55.0
         elif latest_cfo is not None:
-            s_latest_eci = 10.0  # Both accounting loss and cash burn
+            s_latest_eci = 10.0
         else:
             s_latest_eci = None
     else:
@@ -260,7 +264,6 @@ def _score_earnings_cash_integrity(metrics: pd.DataFrame, frequency: str) -> dic
             "submetrics": {}, "evidence": "Operating cash flow or earnings history unavailable.",
         }
 
-    # Diagnostic interpretation of single-year vs cumulative cash conversion
     diagnostic = "Cash backing aligns with multi-period earnings."
     if eci_multi is not None and cfo_ni is not None and (latest_ni is None or latest_ni > 0):
         if eci_multi < 0.70 and cfo_ni >= 1.0:
@@ -300,25 +303,16 @@ def _score_earnings_cash_integrity(metrics: pd.DataFrame, frequency: str) -> dic
 
 
 def _score_balance_sheet_stress(metrics: pd.DataFrame) -> dict[str, Any]:
-    """Component C: Balance Sheet Stress Resistance (BSR — 20%).
+    """Component C: Balance Sheet Stress Resistance (BSR — 20%)."""
+    d_eq = _last_valid(metrics, "Debt / Equity")
+    d_as = _last_valid(metrics, "Debt / Assets %")
+    curr_r = _last_valid(metrics, "Current ratio")
+    int_cov = _last_valid(metrics, "Interest coverage")
+    cash_debt = _last_valid(metrics, "Cash / Debt")
+    debt_now, debt_prev = _last_two_valid(metrics, "Total debt")
+    assets_now = _last_valid(metrics, "Total assets")
 
-    Evaluates Debt/Equity, Debt/Assets, Current Ratio, Interest Coverage,
-    Cash/Debt cushion, and Leverage Evolution ΔL = (Debt_t - Debt_{t-1}) / Debt_{t-1}.
-    """
-    row = metrics.iloc[-1]
-    prev = metrics.iloc[-2] if len(metrics) >= 2 else None
-
-    d_eq = _val(row, "Debt / Equity")
-    d_as = _val(row, "Debt / Assets %")
-    curr_r = _val(row, "Current ratio")
-    int_cov = _val(row, "Interest coverage")
-    cash_debt = _val(row, "Cash / Debt")
-    debt_now = _val(row, "Total debt")
-    debt_prev = _val(prev, "Total debt") if prev is not None else None
-    assets_now = _val(row, "Total assets")
-
-    # Leverage evolution ΔL with zero/near-zero debt guardrail
-    delta_l_pct = _val(row, "Debt growth %")
+    delta_l_pct = _last_valid(metrics, "Debt growth %")
     s_debt_trend: float | None = None
     debt_trend_note = None
     virtually_debt_free = (
@@ -342,7 +336,7 @@ def _score_balance_sheet_stress(metrics: pd.DataFrame) -> dict[str, Any]:
     s_da = _piecewise(d_as, [(0.0, 100.0), (10.0, 92.0), (20.0, 80.0), (35.0, 58.0), (50.0, 35.0), (70.0, 10.0)])
     s_ic = _piecewise(int_cov, [(0.0, 5.0), (1.5, 22.0), (3.0, 50.0), (6.0, 75.0), (12.0, 92.0), (25.0, 100.0)])
     if s_ic is None and virtually_debt_free:
-        s_ic = 95.0  # Minimal/no interest burden on debt-free balance sheets
+        s_ic = 95.0
     s_cr = _piecewise(curr_r, [(0.5, 10.0), (0.9, 35.0), (1.2, 65.0), (1.6, 85.0), (2.2, 95.0), (3.5, 90.0)])
     s_cash = _piecewise(cash_debt, [(0.05, 20.0), (0.25, 45.0), (0.5, 65.0), (1.0, 88.0), (2.0, 100.0)])
 
@@ -392,40 +386,35 @@ def _score_balance_sheet_stress(metrics: pd.DataFrame) -> dict[str, Any]:
 
 
 def _score_capital_efficiency(metrics: pd.DataFrame) -> dict[str, Any]:
-    """Component D: Capital Efficiency & Retention (CER — 15%).
-
-    Evaluates ROE, ROA, Reserves/Retained Earnings growth, Asset-vs-Earnings
-    growth efficiency, and incremental earnings-to-assets CER_growth = ΔNI / ΔAssets
-    (with strict denominator guardrails).
-    """
-    row = metrics.iloc[-1]
-    roe = _val(row, "ROE (ending equity) %")
-    roa = _val(row, "ROA (ending assets) %")
-    res_g = _val(row, "Reserves growth %")
-    asset_g = _val(row, "Asset growth %")
-    ni_g = _val(row, "Net income growth %")
-    cer_inc = _val(row, "Incremental NI / Incremental Assets")
+    """Component D: Capital Efficiency & Retention (CER — 15%)."""
+    roe = _last_valid(metrics, "ROE (ending equity) %")
+    roa = _last_valid(metrics, "ROA (ending assets) %")
+    roce = _last_valid(metrics, "ROCE %")
+    res_g = _last_valid(metrics, "Reserves growth %")
+    asset_g = _last_valid(metrics, "Asset growth %")
+    ni_g = _last_valid(metrics, "Net income growth %")
+    # For incremental NI/Assets, evaluate on the latest row where assets & NI exist (respecting denominator guardrail)
+    cer_inc = _val(metrics.iloc[-1], "Incremental NI / Incremental Assets")
 
     s_roe = _piecewise(roe, [(-10.0, 5.0), (0.0, 18.0), (8.0, 48.0), (15.0, 75.0), (22.0, 92.0), (32.0, 100.0)])
     s_roa = _piecewise(roa, [(-5.0, 5.0), (0.0, 18.0), (4.0, 48.0), (8.0, 74.0), (14.0, 92.0), (20.0, 100.0)])
+    s_roce = _piecewise(roce, [(-5.0, 5.0), (0.0, 18.0), (8.0, 48.0), (15.0, 76.0), (24.0, 93.0), (35.0, 100.0)])
     s_res = _piecewise(res_g, [(-15.0, 12.0), (0.0, 45.0), (8.0, 72.0), (15.0, 88.0), (25.0, 98.0)])
-
-    # CER_growth = ΔNI / ΔAssets (only scored when denominator guardrail passed: ΔAssets > 2% of prior assets)
     s_cer_inc = _piecewise(
         cer_inc, [(-0.15, 10.0), (0.0, 32.0), (0.05, 58.0), (0.10, 78.0), (0.18, 93.0), (0.30, 100.0)]
     )
 
-    # Asset vs Net Income growth coherence (rewarding capital-light compounding)
     s_asset_coh: float | None = None
     if asset_g is not None and ni_g is not None:
         spread = ni_g - asset_g
         s_asset_coh = _piecewise(spread, [(-30.0, 15.0), (-10.0, 42.0), (0.0, 68.0), (10.0, 86.0), (25.0, 98.0)])
 
     score = _weighted_avg([
-        (s_roe, 0.30),
-        (s_roa, 0.25),
-        (s_cer_inc, 0.20),
-        (s_res, 0.15),
+        (s_roe, 0.25),
+        (s_roa, 0.20),
+        (s_roce, 0.15),
+        (s_cer_inc, 0.18),
+        (s_res, 0.12),
         (s_asset_coh, 0.10),
     ])
     if score is None:
@@ -439,10 +428,12 @@ def _score_capital_efficiency(metrics: pd.DataFrame) -> dict[str, Any]:
         ev_parts.append(f"ROE={roe:.1f}%")
     if roa is not None:
         ev_parts.append(f"ROA={roa:.1f}%")
+    if roce is not None:
+        ev_parts.append(f"ROCE={roce:.1f}%")
     if cer_inc is not None:
         ev_parts.append(f"ΔNI/ΔAssets={cer_inc:.2f}")
     else:
-        ev_parts.append("ΔNI/ΔAssets=N/A (asset-change guardrail)")
+        ev_parts.append("ΔNI/ΔAssets=Guarded")
     if res_g is not None:
         ev_parts.append(f"Reserves Δ={res_g:+.1f}%")
 
@@ -454,6 +445,7 @@ def _score_capital_efficiency(metrics: pd.DataFrame) -> dict[str, Any]:
         "submetrics": {
             "ROE (ending equity) %": round(roe, 2) if roe is not None else None,
             "ROA (ending assets) %": round(roa, 2) if roa is not None else None,
+            "ROCE %": round(roce, 2) if roce is not None else None,
             "Incremental ΔNI / ΔAssets": round(cer_inc, 3) if cer_inc is not None else "Guarded (ΔAssets <= 2%)",
             "Reserves Growth %": round(res_g, 2) if res_g is not None else None,
             "Asset Growth %": round(asset_g, 2) if asset_g is not None else None,
@@ -463,12 +455,7 @@ def _score_capital_efficiency(metrics: pd.DataFrame) -> dict[str, Any]:
 
 
 def _score_operating_consistency(metrics: pd.DataFrame) -> dict[str, Any]:
-    """Component E: Operating Consistency (OC — 15%).
-
-    Uses 1 / (1 + sigma) normalized stability scores across observed periods
-    for Operating Margin, Net Margin, Revenue Growth, CFO/Revenue, and Debt/Assets.
-    Requires at least 3 periods for a metric to compute volatility.
-    """
+    """Component E: Operating Consistency (OC — 15%)."""
     def _stability(col: str, scale: float) -> tuple[float | None, float | None, float | None]:
         if col not in metrics.columns:
             return None, None, None
@@ -476,7 +463,7 @@ def _score_operating_consistency(metrics: pd.DataFrame) -> dict[str, Any]:
         if len(s) < 3:
             return None, None, None
         sigma = float(s.std(ddof=1))
-        raw_inv = 1.0 / (1.0 + sigma / 100.0)  # Exact 1 / (1 + sigma_decimal)
+        raw_inv = 1.0 / (1.0 + sigma / 100.0)
         norm_score = _clamp((1.0 / (1.0 + sigma / scale)) * 100.0)
         return norm_score, sigma, raw_inv
 
@@ -583,7 +570,6 @@ def _row_divergence_series(metrics: pd.DataFrame) -> pd.DataFrame:
     """Compute historical period-by-period raw divergence indicators for Z-score standardization."""
     out = pd.DataFrame(index=metrics.index)
 
-    # D1 raw: max(0, RevGrowth - CFOGrowth) + 0.5*max(0, NIGrowth - CFOGrowth) + 0.5*max(0, RecGrowth - RevGrowth)
     rev_g = pd.to_numeric(metrics.get("Revenue growth %"), errors="coerce")
     ni_g = pd.to_numeric(metrics.get("Net income growth %"), errors="coerce")
     cfo_g = pd.to_numeric(metrics.get("CFO growth %"), errors="coerce")
@@ -592,12 +578,10 @@ def _row_divergence_series(metrics: pd.DataFrame) -> pd.DataFrame:
     d1_rev = np.maximum(0.0, rev_g - cfo_g)
     d1_ni = np.maximum(0.0, ni_g - cfo_g)
     d1_rec = np.maximum(0.0, rec_gap)
-    d1 = d1_rev.copy()
-    d1 = np.where(pd.notna(d1) & pd.notna(d1_ni), d1 + 0.5 * d1_ni, np.where(pd.notna(d1), d1, d1_ni))
+    d1 = np.where(pd.notna(d1_rev) & pd.notna(d1_ni), d1_rev + 0.5 * d1_ni, np.where(pd.notna(d1_rev), d1_rev, d1_ni))
     d1 = np.where(pd.notna(d1) & pd.notna(d1_rec), d1 + 0.5 * d1_rec, d1)
     out["D1_raw"] = d1
 
-    # D2 raw: Profit-Cash shortfall max(0, 1.0 - CFO/NI) * 100 + positive accrual intensity (NI - CFO)/Assets * 100
     cfo_ni = pd.to_numeric(metrics.get("CFO / Net income"), errors="coerce")
     ni = pd.to_numeric(metrics.get("Net income"), errors="coerce")
     cfo = pd.to_numeric(metrics.get("Operating cash flow"), errors="coerce")
@@ -606,11 +590,9 @@ def _row_divergence_series(metrics: pd.DataFrame) -> pd.DataFrame:
     accrual = np.where((assets > 0) & pd.notna(ni) & pd.notna(cfo), np.maximum(0.0, (ni - cfo) / assets) * 100.0, np.nan)
     out["D2_raw"] = np.where(pd.notna(shortfall) & pd.notna(accrual), shortfall + 2.0 * accrual, shortfall)
 
-    # D3 raw: Asset growth outpacing Net Income growth max(0, AssetGrowth - NIGrowth)
     asset_g = pd.to_numeric(metrics.get("Asset growth %"), errors="coerce")
     out["D3_raw"] = np.where(pd.notna(asset_g) & pd.notna(ni_g), np.maximum(0.0, asset_g - ni_g), np.nan)
 
-    # D4 raw: Debt growth outpacing Operating Profit growth max(0, DebtGrowth - EBITGrowth)
     debt_g = pd.to_numeric(metrics.get("Debt growth %"), errors="coerce")
     op_g = pd.to_numeric(metrics.get("Operating income growth %"), errors="coerce")
     out["D4_raw"] = np.where(pd.notna(debt_g) & pd.notna(op_g), np.maximum(0.0, debt_g - op_g), np.nan)
@@ -628,20 +610,17 @@ def compute_efsd(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, 
             "note": "No mapped financial history available to calculate EFSD.",
         }
 
-    row = metrics.iloc[-1]
-    prev = metrics.iloc[-2] if len(metrics) >= 2 else None
     hist_div = _row_divergence_series(metrics)
 
     # --- Signal 1: Growth-Cash Divergence ---
-    rev_g = _val(row, "Revenue growth %")
-    ni_g = _val(row, "Net income growth %")
-    cfo_g = _val(row, "CFO growth %")
-    rec_gap = _val(row, "Receivables minus revenue growth (pp)")
-    d1_raw = _val(hist_div.iloc[-1], "D1_raw")
+    rev_g = _last_valid(metrics, "Revenue growth %")
+    ni_g = _last_valid(metrics, "Net income growth %")
+    cfo_g = _last_valid(metrics, "CFO growth %")
+    rec_gap = _last_valid(metrics, "Receivables minus revenue growth (pp)")
+    d1_raw = _last_valid(hist_div, "D1_raw")
     d1_z = _historical_z(hist_div["D1_raw"], d1_raw)
 
     d1_score = _piecewise(d1_raw, [(0.0, 5.0), (10.0, 22.0), (25.0, 48.0), (45.0, 72.0), (75.0, 92.0), (110.0, 100.0)])
-    # Extra flag if revenue & profit grew while CFO fell negatively
     if d1_score is not None and rev_g is not None and rev_g > 5 and cfo_g is not None and cfo_g < -10:
         d1_score = _clamp(d1_score + 12.0)
 
@@ -654,11 +633,12 @@ def compute_efsd(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, 
         d1_ev.append(f"RecG−RevG {rec_gap:+.1f}pp")
 
     # --- Signal 2: Profit-Cash Divergence ---
-    cfo_ni = _val(row, "CFO / Net income")
-    cum_cfo_ni = _val(row, "Cumulative CFO / NI")
-    ni_now = _val(row, "Net income")
-    cfo_now = _val(row, "Operating cash flow")
-    d2_raw = _val(hist_div.iloc[-1], "D2_raw")
+    cfo_ni = _last_valid(metrics, "CFO / Net income")
+    cum_cfo_ni = _last_valid(metrics, "Cumulative CFO / NI")
+    cf_pairs = metrics[["Operating cash flow", "Net income"]].dropna()
+    ni_now = float(cf_pairs["Net income"].iloc[-1]) if not cf_pairs.empty else _last_valid(metrics, "Net income")
+    cfo_now = float(cf_pairs["Operating cash flow"].iloc[-1]) if not cf_pairs.empty else _last_valid(metrics, "Operating cash flow")
+    d2_raw = _last_valid(hist_div, "D2_raw")
     d2_z = _historical_z(hist_div["D2_raw"], d2_raw)
 
     d2_parts: list[tuple[float | None, float]] = []
@@ -669,7 +649,6 @@ def compute_efsd(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, 
         s_cum = _piecewise(1.0 - cum_cfo_ni, [(-0.2, 5.0), (0.0, 12.0), (0.2, 38.0), (0.5, 72.0), (0.9, 95.0)])
         d2_parts.append((s_cum, 0.35))
     if cfo_ni is not None and cum_cfo_ni is not None:
-        # Deteriorating gap vs multi-period norm
         deterioration = max(0.0, cum_cfo_ni - cfo_ni)
         s_det = _piecewise(deterioration, [(0.0, 5.0), (0.15, 25.0), (0.35, 58.0), (0.7, 90.0)])
         d2_parts.append((s_det, 0.15))
@@ -686,16 +665,15 @@ def compute_efsd(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, 
         d2_ev.append("Positive profit with negative operating cash flow")
 
     # --- Signal 3: Asset-Earnings Divergence ---
-    asset_g = _val(row, "Asset growth %")
-    cer_inc = _val(row, "Incremental NI / Incremental Assets")
-    d3_raw = _val(hist_div.iloc[-1], "D3_raw")
+    asset_g = _last_valid(metrics, "Asset growth %")
+    cer_inc = _last_valid(metrics, "Incremental NI / Incremental Assets")
+    d3_raw = _last_valid(hist_div, "D3_raw")
     d3_z = _historical_z(hist_div["D3_raw"], d3_raw)
 
     d3_parts: list[tuple[float | None, float]] = []
     if d3_raw is not None:
         d3_parts.append((_piecewise(d3_raw, [(0.0, 8.0), (8.0, 25.0), (18.0, 50.0), (35.0, 78.0), (60.0, 96.0)]), 0.65))
     if cer_inc is not None and asset_g is not None and asset_g > 5.0:
-        # Expanding assets yielding negative or tiny incremental profit
         d3_parts.append((_piecewise(cer_inc, [(-0.15, 92.0), (0.0, 72.0), (0.04, 45.0), (0.10, 20.0), (0.20, 8.0)]), 0.35))
     d3_score = _weighted_avg(d3_parts)
 
@@ -708,16 +686,13 @@ def compute_efsd(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, 
         d3_ev.append(f"ΔNI/ΔAssets={cer_inc:.2f}")
 
     # --- Signal 4: Debt-Performance Divergence ---
-    debt_g = _val(row, "Debt growth %")
-    op_g = _val(row, "Operating income growth %")
-    debt_assets = _val(row, "Debt / Assets %")
-    prev_da = _val(prev, "Debt / Assets %") if prev is not None else None
-    ic_now = _val(row, "Interest coverage")
-    ic_prev = _val(prev, "Interest coverage") if prev is not None else None
-    d4_raw = _val(hist_div.iloc[-1], "D4_raw")
+    debt_g = _last_valid(metrics, "Debt growth %")
+    op_g = _last_valid(metrics, "Operating income growth %")
+    debt_assets, prev_da = _last_two_valid(metrics, "Debt / Assets %")
+    ic_now, ic_prev = _last_two_valid(metrics, "Interest coverage")
+    d4_raw = _last_valid(hist_div, "D4_raw")
     d4_z = _historical_z(hist_div["D4_raw"], d4_raw)
 
-    # Guardrail: virtually debt-free companies (<3% Debt/Assets) have negligible debt-performance friction.
     if debt_assets is not None and debt_assets < 3.0:
         d4_score = 5.0
         d4_ev = [f"Minimal leverage (Debt/Assets={debt_assets:.1f}%)"]
@@ -797,21 +772,16 @@ def compute_efsd(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, 
 # ======================================================================
 
 def compute_trajectories(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, dict[str, str]]:
-    """Classify multi-period direction for Growth, Cash Conversion, Leverage, and Margin."""
-    if len(metrics) < 2:
-        return {
-            "Growth": {"direction": "Insufficient data", "detail": "Need at least 2 periods."},
-            "Cash Conversion": {"direction": "Insufficient data", "detail": "Need at least 2 periods."},
-            "Leverage": {"direction": "Insufficient data", "detail": "Need at least 2 periods."},
-            "Operating Margin": {"direction": "Insufficient data", "detail": "Need at least 2 periods."},
-        }
+    """Classify multi-period direction for Growth, Cash Conversion, Leverage, and Margin.
 
-    row = metrics.iloc[-1]
-    prev = metrics.iloc[-2]
+    Uses period-resilient valid observation lookups so trailing partial/interim rows
+    never blank out computable trajectories.
+    """
+    is_quarterly = str(frequency or "annual").strip().lower() == "quarterly"
 
     # Growth trajectory
-    rg_now, rg_prev = _val(row, "Revenue growth %"), _val(prev, "Revenue growth %")
-    op_now, op_prev = _val(row, "Operating income growth %"), _val(prev, "Operating income growth %")
+    rg_now, rg_prev = _last_two_valid(metrics, "Revenue growth %")
+    op_now = _last_valid(metrics, "Operating income growth %")
     if rg_now is not None and rg_prev is not None:
         diff = rg_now - rg_prev
         if diff >= 3.0 or (rg_now > 10 and (op_now is None or op_now >= rg_now)):
@@ -825,11 +795,11 @@ def compute_trajectories(metrics: pd.DataFrame, frequency: str = "annual") -> di
         g_dir = "Improving" if rg_now >= 10 else "Weakening" if rg_now < 0 else "Stable"
         g_det = f"Latest YoY revenue growth {rg_now:+.1f}%"
     else:
-        g_dir, g_det = "Insufficient data", "Revenue growth history unavailable."
+        g_dir, g_det = "Insufficient data", "Need ≥2 periods of revenue."
 
     # Cash conversion trajectory
-    cc_now, cc_prev = _val(row, "CFO / Net income"), _val(prev, "CFO / Net income")
-    cum_cc = _val(row, "Cumulative CFO / NI")
+    cc_now, cc_prev = _last_two_valid(metrics, "CFO / Net income")
+    cum_cc = _last_valid(metrics, "Cumulative CFO / NI")
     if cc_now is not None and cc_prev is not None:
         diff = cc_now - cc_prev
         if diff >= 0.15 or (cc_now >= 1.0 and diff >= -0.05):
@@ -839,11 +809,15 @@ def compute_trajectories(metrics: pd.DataFrame, frequency: str = "annual") -> di
         else:
             cc_dir = "Stable"
         cc_det = f"CFO/NI {cc_prev:.2f}x → {cc_now:.2f}x" + (f" (cum. {cum_cc:.2f}x)" if cum_cc is not None else "")
+    elif cc_now is not None:
+        cc_dir = "Improving" if cc_now >= 1.1 else "Weakening" if cc_now < 0.7 else "Stable"
+        cc_det = f"Latest CFO/NI {cc_now:.2f}x"
     else:
-        cc_dir, cc_det = "Insufficient data", "Multi-period CFO/NI unavailable."
+        cc_dir = "Not reported quarterly" if is_quarterly else "Insufficient data"
+        cc_det = "Switch to Annual for full cash-flow history." if is_quarterly else "Cash-flow history unavailable."
 
     # Leverage trajectory (lower Debt/Assets = Improving!)
-    da_now, da_prev = _val(row, "Debt / Assets %"), _val(prev, "Debt / Assets %")
+    da_now, da_prev = _last_two_valid(metrics, "Debt / Assets %")
     if da_now is not None and da_prev is not None:
         diff = da_now - da_prev
         if da_now < 3.0 and da_prev < 3.0:
@@ -858,11 +832,15 @@ def compute_trajectories(metrics: pd.DataFrame, frequency: str = "annual") -> di
         else:
             lev_dir = "Stable"
             lev_det = f"Debt/Assets {da_prev:.1f}% → {da_now:.1f}%"
+    elif da_now is not None:
+        lev_dir = "Stable" if da_now <= 35.0 else "Weakening"
+        lev_det = f"Latest Debt/Assets {da_now:.1f}%"
     else:
-        lev_dir, lev_det = "Insufficient data", "Multi-period balance-sheet leverage unavailable."
+        lev_dir = "Not reported quarterly" if is_quarterly else "Insufficient data"
+        lev_det = "Switch to Annual for balance-sheet leverage." if is_quarterly else "Balance-sheet leverage unavailable."
 
     # Operating margin trajectory
-    opm_now, opm_prev = _val(row, "Operating margin %"), _val(prev, "Operating margin %")
+    opm_now, opm_prev = _last_two_valid(metrics, "Operating margin %")
     if opm_now is not None and opm_prev is not None:
         diff = opm_now - opm_prev
         if diff >= 1.0:
@@ -872,6 +850,9 @@ def compute_trajectories(metrics: pd.DataFrame, frequency: str = "annual") -> di
         else:
             m_dir = "Stable"
         m_det = f"OPM {opm_prev:.1f}% → {opm_now:.1f}% ({diff:+.1f}pp)"
+    elif opm_now is not None:
+        m_dir = "Stable"
+        m_det = f"Latest OPM {opm_now:.1f}%"
     else:
         m_dir, m_det = "Insufficient data", "Operating margin history unavailable."
 
@@ -888,19 +869,7 @@ def compute_trajectories(metrics: pd.DataFrame, frequency: str = "annual") -> di
 # ======================================================================
 
 def evaluate_deterioration_signals(metrics: pd.DataFrame, frequency: str = "annual") -> dict[str, Any]:
-    """Evaluate the 5 Financial Deterioration Event conditions across historical periods.
-
-    Defines Y_t = 1 if >= 2 of the 5 deterioration triggers fire in period t:
-      1. Material OPM decline (ΔOPM <= -2.0 pp)
-      2. Material cash-conversion drop (CFO/NI < 0.70 or ΔCFO/NI <= -0.25)
-      3. Significant leverage increase (ΔDebt/Assets >= +5.0 pp or Debt growth >= +25%)
-      4. Interest coverage erosion (drop >= 25% or falling below 2.5x)
-      5. Substantial CFO/Revenue decline (ΔCFO/Rev <= -3.0 pp)
-
-    Important: Does NOT output a fabricated ML probability. Reports observed historical
-    event triggers and an honest heuristic watchlist tier until a cross-sectional
-    multi-company training corpus is calibrated in Phase 2.
-    """
+    """Evaluate the 5 Financial Deterioration Event conditions across historical periods."""
     if len(metrics) < 2:
         return {
             "latest_triggers": [],
@@ -970,3 +939,4 @@ def evaluate_deterioration_signals(metrics: pd.DataFrame, frequency: str = "annu
             "rule-based deterioration conditions in the issuer's reported statements."
         ),
     }
+
