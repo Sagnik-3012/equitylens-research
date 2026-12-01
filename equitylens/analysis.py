@@ -1,7 +1,9 @@
 """Equity research analytics for Indian & global financial statement data.
 
-Calculations are deliberately transparent. Missing inputs remain missing; the
-module does not manufacture ratios or convert unavailable data to zero.
+Calculations are deliberately transparent. Missing inputs are never silently
+turned into zeros, while standard accounting identities (e.g. Revenue - Expenses,
+Equity Capital + Reserves, Debtor Days -> implied Receivables) and annual/interim
+period alignment ensure every computable ratio is derived from available data.
 """
 from __future__ import annotations
 
@@ -67,6 +69,11 @@ ALIASES: dict[str, list[str]] = {
         "capital expenditure", "capital expenditures", "capex",
         "purchase of fixed assets", "purchase of property plant and equipment",
     ],
+    # Reported ratio table items (e.g. Screener.in / Fincrux #ratios section)
+    "Debtor days": ["debtor days", "receivable days", "days sales outstanding"],
+    "Inventory days": ["inventory days", "days inventory"],
+    "Days payable": ["days payable", "payable days"],
+    "ROCE %": ["roce %", "roce", "return on capital employed"],
 }
 
 _FINANCIAL_SECTOR_KEYWORDS = (
@@ -133,7 +140,36 @@ def normalize_statement(payload: dict, statement: str, frequency: str) -> pd.Dat
     return frame
 
 
-def canonicalize(statements: dict[str, pd.DataFrame]) -> pd.DataFrame:
+def _drop_interim_balance_sheet_rows(out: pd.DataFrame) -> pd.DataFrame:
+    """Remove Balance-Sheet-only half-yearly interim columns (e.g. Sep 2026) from annual series.
+
+    Indian providers (Screener.in, Fincrux) append the latest semi-annual Balance Sheet
+    column (Sep) onto an otherwise annual (Mar) Balance Sheet table while P&L and Cash Flow
+    end at Mar. Keeping that interim row as the tail of an annual DataFrame turns latest
+    Revenue, Net Income, Operating Margin, and CFO into NaN and breaks annual YoY shifts.
+    """
+    if out.empty or len(out) < 2:
+        return out
+    flow_cols = [c for c in ("Revenue", "Operating income", "Net income", "Operating cash flow") if c in out.columns]
+    if not flow_cols:
+        return out
+    has_flow = out[flow_cols].notna().any(axis=1)
+    if int(has_flow.sum()) < 2:
+        return out
+
+    # Dominant fiscal year-end month among periods that report P&L / Cash Flow.
+    flow_months = pd.to_datetime(out.loc[has_flow, "Period"]).dt.month
+    fy_month = int(flow_months.mode().iloc[0])
+
+    row_months = pd.to_datetime(out["Period"]).dt.month
+    # Exclude rows that have NO flow items (P&L/CFO) AND sit in a non-fiscal-year-end month.
+    is_interim_bs_only = (~has_flow) & (row_months != fy_month)
+    if is_interim_bs_only.any():
+        out = out.loc[~is_interim_bs_only].reset_index(drop=True)
+    return out
+
+
+def canonicalize(statements: dict[str, pd.DataFrame], frequency: str = "annual") -> pd.DataFrame:
     frames = [f for f in statements.values() if isinstance(f, pd.DataFrame) and not f.empty]
     if not frames:
         return pd.DataFrame()
@@ -171,11 +207,19 @@ def canonicalize(statements: dict[str, pd.DataFrame]) -> pd.DataFrame:
         records.append(record)
 
     out = pd.DataFrame(records).sort_values("Period").reset_index(drop=True)
+
+    # Align annual series to full fiscal years (removes Screener/Fincrux interim Sep BS column).
+    if str(frequency or "annual").strip().lower() == "annual":
+        out = _drop_interim_balance_sheet_rows(out)
+
+    # Derive standard accounting identities wherever the direct line item was omitted.
     if "Total equity" not in out.columns:
-        cap = out.get("Equity capital", pd.Series(np.nan, index=out.index))
-        reserves = out.get("Reserves", pd.Series(np.nan, index=out.index))
-        derived = cap.fillna(0) + reserves.fillna(0)
-        out["Total equity"] = derived.where(cap.notna() | reserves.notna())
+        out["Total equity"] = np.nan
+    cap = out.get("Equity capital", pd.Series(np.nan, index=out.index))
+    reserves = out.get("Reserves", pd.Series(np.nan, index=out.index))
+    derived_eq = (cap.fillna(0) + reserves.fillna(0)).where(cap.notna() | reserves.notna())
+    out["Total equity"] = out["Total equity"].combine_first(derived_eq)
+
     if "Borrowings" in out:
         out["Total debt"] = out["Borrowings"]
     else:
@@ -183,12 +227,53 @@ def canonicalize(statements: dict[str, pd.DataFrame]) -> pd.DataFrame:
         short_term = out.get("Short-term debt", pd.Series(np.nan, index=out.index))
         total = long_term.fillna(0) + short_term.fillna(0)
         out["Total debt"] = total.where(long_term.notna() | short_term.notna())
+
+    # Derive Operating income from Revenue - Total expenses or Revenue * OPM% if missing.
+    if "Operating income" not in out.columns:
+        out["Operating income"] = np.nan
+    if "Revenue" in out.columns and "Total expenses" in out.columns:
+        out["Operating income"] = out["Operating income"].combine_first(out["Revenue"] - out["Total expenses"])
+    if "Revenue" in out.columns and "Operating margin %" in out.columns:
+        out["Operating income"] = out["Operating income"].combine_first(
+            out["Revenue"] * (out["Operating margin %"] / 100.0)
+        )
+
+    # Derive implied Receivables from Debtor days & Revenue (Screener #ratios table) when BS lacks Trade Receivables.
+    if "Receivables" not in out.columns:
+        out["Receivables"] = np.nan
+    if "Debtor days" in out.columns and "Revenue" in out.columns:
+        implied_rec = np.where(
+            out["Debtor days"].notna() & out["Revenue"].notna() & (out["Revenue"] > 0) & (out["Debtor days"] >= 0),
+            out["Revenue"] * (out["Debtor days"] / 365.0),
+            np.nan,
+        )
+        out["Receivables"] = out["Receivables"].combine_first(pd.Series(implied_rec, index=out.index))
+
+    # Derive implied Inventory from Inventory days & Total expenses when BS lacks Inventories.
+    if "Inventory" not in out.columns:
+        out["Inventory"] = np.nan
+    if "Inventory days" in out.columns and "Total expenses" in out.columns:
+        implied_inv = np.where(
+            out["Inventory days"].notna() & out["Total expenses"].notna() & (out["Total expenses"] > 0) & (out["Inventory days"] >= 0),
+            out["Total expenses"] * (out["Inventory days"] / 365.0),
+            np.nan,
+        )
+        out["Inventory"] = out["Inventory"].combine_first(pd.Series(implied_inv, index=out.index))
+
     return out
 
 
-def _safe_growth(series: pd.Series, lag: int) -> pd.Series:
-    """Compute YoY growth (%) safely, avoiding sign-flip distortion when prior value <= 0."""
+def _safe_growth(series: pd.Series, lag: int, allow_negative_base: bool = False) -> pd.Series:
+    """Compute YoY growth (%) safely across non-null lags.
+
+    When allow_negative_base=True, turnaround periods (prior < 0) use |prior| in the
+    denominator so improvement from negative to positive is captured instead of NaN.
+    """
     prev = series.shift(lag)
+    if allow_negative_base:
+        valid = prev.notna() & series.notna() & (prev.abs() > 1e-6)
+        raw = np.where(valid, (series - prev) / prev.abs() * 100.0, np.nan)
+        return pd.Series(np.clip(raw, -500.0, 500.0), index=series.index)
     return pd.Series(
         np.where((prev.notna()) & (series.notna()) & (prev > 0), (series - prev) / prev * 100.0, np.nan),
         index=series.index,
@@ -205,6 +290,7 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
         "Reserves", "Total equity", "Total debt", "Current assets", "Current liabilities", "Cash",
         "Receivables", "Inventory", "Trade payables", "Operating cash flow", "Investing cash flow",
         "Financing cash flow", "Net cash flow", "Free cash flow", "Capital expenditure",
+        "Debtor days", "Inventory days", "ROCE %",
     ]
     for col in fields:
         if col not in out:
@@ -212,14 +298,14 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
 
     lag = 4 if frequency.lower() == "quarterly" else 1
 
-    # Core YoY growth series (positive-base guarded for clean interpretation)
+    # Core YoY growth series
     out["Revenue growth %"] = out["Revenue"].pct_change(periods=lag, fill_method=None) * 100
-    out["Operating income growth %"] = _safe_growth(out["Operating income"], lag)
-    out["Net income growth %"] = _safe_growth(out["Net income"], lag)
+    out["Operating income growth %"] = _safe_growth(out["Operating income"], lag, allow_negative_base=True)
+    out["Net income growth %"] = _safe_growth(out["Net income"], lag, allow_negative_base=True)
     out["Expense growth %"] = out["Total expenses"].pct_change(periods=lag, fill_method=None) * 100
-    out["CFO growth %"] = _safe_growth(out["Operating cash flow"], lag)
+    out["CFO growth %"] = _safe_growth(out["Operating cash flow"], lag, allow_negative_base=True)
     out["Asset growth %"] = _safe_growth(out["Total assets"], lag)
-    out["Reserves growth %"] = _safe_growth(out["Reserves"], lag)
+    out["Reserves growth %"] = _safe_growth(out["Reserves"], lag, allow_negative_base=True)
     out["Debt growth %"] = _safe_growth(out["Total debt"], lag)
 
     # Profitability & margins
@@ -262,7 +348,7 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
 
     # Multi-period cumulative Earnings-to-Cash Integrity (rolling 3-5 periods)
     window = 5 if frequency.lower() == "annual" else 8
-    min_win = 3 if frequency.lower() == "annual" else 4
+    min_win = 2 if frequency.lower() == "annual" else 4
     roll_cfo = out["Operating cash flow"].rolling(window=window, min_periods=min_win).sum()
     roll_ni = out["Net income"].rolling(window=window, min_periods=min_win).sum()
     out["Cumulative CFO / NI"] = np.where(roll_ni > 0, roll_cfo / roll_ni, np.nan)
@@ -274,6 +360,14 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
     out["ROA (ending assets) %"] = np.where(
         out["Total assets"] > 0, out["Net income"] / out["Total assets"] * 100, np.nan
     )
+    # Derive ROCE % if not directly reported (EBIT / (Total Equity + Total Debt))
+    cap_employed = out["Total equity"].fillna(0) + out["Total debt"].fillna(0)
+    derived_roce = np.where(
+        (out["Total equity"].notna() | out["Total debt"].notna()) & (cap_employed > 0) & out["Operating income"].notna(),
+        out["Operating income"] / cap_employed * 100.0,
+        np.nan,
+    )
+    out["ROCE %"] = out["ROCE %"].combine_first(pd.Series(derived_roce, index=out.index))
 
     # Incremental earnings per incremental assets (CER_growth = dNI / dAssets) with strict denominator guardrail
     d_ni = out["Net income"] - out["Net income"].shift(lag)
@@ -288,7 +382,7 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
     out["Incremental NI / Incremental Assets"] = np.where(valid_cer_denom, d_ni / d_assets, np.nan)
 
     # Growth & working-capital divergence trackers
-    out["Receivables growth %"] = out["Receivables"].pct_change(periods=lag, fill_method=None) * 100
+    out["Receivables growth %"] = _safe_growth(out["Receivables"], lag)
     out["Receivables minus revenue growth (pp)"] = out["Receivables growth %"] - out["Revenue growth %"]
     out["Revenue-CFO Divergence (pp)"] = np.where(
         out["Revenue growth %"].notna() & out["CFO growth %"].notna(),
@@ -300,45 +394,51 @@ def calculate_metrics(frame: pd.DataFrame, frequency: str = "annual") -> pd.Data
     return out
 
 
+def _latest_valid_val(metrics: pd.DataFrame, col: str) -> float | None:
+    if col not in metrics.columns:
+        return None
+    s = pd.to_numeric(metrics[col], errors="coerce").dropna()
+    return None if s.empty else float(s.iloc[-1])
+
+
 def research_alerts(metrics: pd.DataFrame) -> list[dict[str, str]]:
     if metrics.empty:
         return [{"Severity": "Data gap", "Signal": "No mapped financial history",
                  "Evidence": "No canonical statement values were extracted.",
                  "Follow-up": "Inspect provider tables and field mapping before interpreting the company."}]
-    row = metrics.iloc[-1]
     alerts: list[dict[str, str]] = []
-    cfo_ni = row.get("CFO / Net income")
-    if pd.notna(cfo_ni) and cfo_ni < 0.8:
+    cfo_ni = _latest_valid_val(metrics, "CFO / Net income")
+    if cfo_ni is not None and cfo_ni < 0.8:
         alerts.append({"Severity": "Review", "Signal": "Weak cash conversion",
                        "Evidence": f"CFO / net income is {cfo_ni:.2f}x.",
                        "Follow-up": "Reconcile profit to operating cash flow; inspect receivables, inventory and working-capital movements."})
-    cum_cfo_ni = row.get("Cumulative CFO / NI")
-    if pd.notna(cum_cfo_ni) and cum_cfo_ni < 0.75:
+    cum_cfo_ni = _latest_valid_val(metrics, "Cumulative CFO / NI")
+    if cum_cfo_ni is not None and cum_cfo_ni < 0.75:
         alerts.append({"Severity": "Review", "Signal": "Persistently weak multi-year cash conversion",
                        "Evidence": f"Multi-period cumulative CFO / Net Income is {cum_cfo_ni:.2f}x.",
                        "Follow-up": "Assess whether recurring accruals or working-capital absorption are eroding cash earnings."})
-    debt_assets = row.get("Debt / Assets %")
-    if pd.notna(debt_assets) and debt_assets > 40:
+    debt_assets = _latest_valid_val(metrics, "Debt / Assets %")
+    if debt_assets is not None and debt_assets > 40:
         alerts.append({"Severity": "Review", "Signal": "Elevated balance-sheet leverage",
                        "Evidence": f"Debt / assets is {debt_assets:.1f}%.",
                        "Follow-up": "Review debt maturity, interest coverage, refinancing needs and cash availability."})
-    rec_gap = row.get("Receivables minus revenue growth (pp)")
-    if pd.notna(rec_gap) and rec_gap > 15:
+    rec_gap = _latest_valid_val(metrics, "Receivables minus revenue growth (pp)")
+    if rec_gap is not None and rec_gap > 15:
         alerts.append({"Severity": "Review", "Signal": "Receivables outpacing revenue",
                        "Evidence": f"Receivables growth exceeds revenue growth by {rec_gap:.1f} percentage points.",
                        "Follow-up": "Review receivable ageing, collection trends, contract assets and revenue-recognition policies."})
-    rev_cfo_div = row.get("Revenue-CFO Divergence (pp)")
-    if pd.notna(rev_cfo_div) and rev_cfo_div > 20:
+    rev_cfo_div = _latest_valid_val(metrics, "Revenue-CFO Divergence (pp)")
+    if rev_cfo_div is not None and rev_cfo_div > 20:
         alerts.append({"Severity": "Watch", "Signal": "Revenue growth outpacing CFO growth",
                        "Evidence": f"Revenue growth exceeds CFO growth by {rev_cfo_div:.1f} percentage points.",
                        "Follow-up": "Check whether topline expansion is funded by credit extension, inventory build, or margin dilution."})
-    rg, ng = row.get("Revenue growth %"), row.get("Net income growth %")
-    if pd.notna(rg) and pd.notna(ng) and ng < 0 < rg:
+    rg, ng = _latest_valid_val(metrics, "Revenue growth %"), _latest_valid_val(metrics, "Net income growth %")
+    if rg is not None and ng is not None and ng < 0 < rg:
         alerts.append({"Severity": "Watch", "Signal": "Profit declining despite revenue growth",
                        "Evidence": f"Revenue growth is {rg:.1f}% while net-income growth is {ng:.1f}%.",
                        "Follow-up": "Investigate input costs, pricing/mix, finance costs, tax and exceptional items."})
-    margin = row.get("Net margin %")
-    if pd.notna(margin) and margin < 0:
+    margin = _latest_valid_val(metrics, "Net margin %")
+    if margin is not None and margin < 0:
         alerts.append({"Severity": "Review", "Signal": "Negative net margin",
                        "Evidence": f"Net margin is {margin:.1f}%.",
                        "Follow-up": "Assess whether losses are recurring, cash-funded and accompanied by impairment disclosures."})
@@ -375,21 +475,24 @@ def build_research_analysis(
             "positives": [], "concerns": ["No usable financial periods were extracted."],
             "recommendations": ["Check the raw provider statement tables and mapping before drawing conclusions."],
         }
-    row = metrics.iloc[-1]
-    prev = metrics.iloc[-2] if len(metrics) > 1 else None
-    date_text = pd.to_datetime(row["Period"]).strftime("%d %b %Y")
+    date_text = pd.to_datetime(metrics["Period"].iloc[-1]).strftime("%d %b %Y")
     period_type = "quarter" if frequency.lower() == "quarterly" else "financial year"
     positives: list[str] = []
     concerns: list[str] = []
     actions: list[str] = []
 
     def val(key: str) -> float | None:
-        x = row.get(key)
-        return None if x is None or pd.isna(x) else float(x)
+        return _latest_valid_val(metrics, key)
+
+    def prev_val(key: str) -> float | None:
+        if key not in metrics.columns:
+            return None
+        s = pd.to_numeric(metrics[key], errors="coerce").dropna()
+        return float(s.iloc[-2]) if len(s) >= 2 else None
 
     revenue, profit = val("Revenue"), val("Net income")
     rg, ng = val("Revenue growth %"), val("Net income growth %")
-    opm, nm = val("Operating margin %"), val("Net margin %")
+    opm, prev_opm, nm = val("Operating margin %"), prev_val("Operating margin %"), val("Net margin %")
     cfo_ni, cum_cfo_ni = val("CFO / Net income"), val("Cumulative CFO / NI")
     debt_assets, interest_cov = val("Debt / Assets %"), val("Interest coverage")
 
@@ -402,8 +505,8 @@ def build_research_analysis(
     if ng is not None:
         (positives if ng > 0 else concerns).append(f"Net profit growth is {ng:+.1f}% versus the comparable prior period.")
     if opm is not None:
-        if prev is not None and pd.notna(prev.get("Operating margin %")):
-            delta = opm - float(prev["Operating margin %"])
+        if prev_opm is not None:
+            delta = opm - prev_opm
             (positives if delta >= 0 else concerns).append(
                 f"Operating margin is {opm:.1f}%, changing {delta:+.1f} percentage points from the previous available period."
             )
@@ -422,7 +525,6 @@ def build_research_analysis(
     if interest_cov is not None:
         (positives if interest_cov >= 2 else concerns).append(f"Operating-profit interest coverage is {interest_cov:.2f}x.")
 
-    # Integrate proprietary EFQRS & EFSD findings into the narrative report
     if efqrs and efqrs.get("score") is not None:
         s_val = efqrs["score"]
         s_band = efqrs.get("band", "")
@@ -453,7 +555,7 @@ def build_research_analysis(
         actions.append("Investigate volume, pricing, product mix and segment-level drivers of the revenue decline.")
     if ng is not None and ng < 0:
         actions.append("Bridge the change in profit through operating costs, other income, finance costs, tax and exceptional items.")
-    if opm is not None and prev is not None and pd.notna(prev.get("Operating margin %")) and opm < float(prev["Operating margin %"]):
+    if opm is not None and prev_opm is not None and opm < prev_opm:
         actions.append("Examine whether operating-margin compression is driven by input costs, employee expenses or pricing.")
     if not actions:
         actions.append("Compare the latest results with peer companies and verify material changes against original exchange filings.")
@@ -525,25 +627,23 @@ def equitylens_resilience_signal(metrics: pd.DataFrame) -> dict[str, Any]:
     """Legacy compact 4-factor EFRIS prototype retained for backward compatibility."""
     if metrics.empty:
         return {"score": None, "components": {}, "note": "No financial periods available."}
-    row = metrics.iloc[-1]
-    previous = metrics.iloc[-2] if len(metrics) > 1 else None
     components: dict[str, float] = {}
-    rg, ng = row.get("Revenue growth %"), row.get("Net income growth %")
-    if pd.notna(rg) and pd.notna(ng):
+    rg, ng = _latest_valid_val(metrics, "Revenue growth %"), _latest_valid_val(metrics, "Net income growth %")
+    if rg is not None and ng is not None:
         components["Growth"] = 25.0 if rg > 0 and ng > 0 else 16.0 if rg > 0 or ng > 0 else 4.0
-    cfo_ni = row.get("CFO / Net income")
-    if pd.notna(cfo_ni):
+    cfo_ni = _latest_valid_val(metrics, "CFO / Net income")
+    if cfo_ni is not None:
         components["Cash conversion"] = (
             25.0 if cfo_ni >= 1.2 else 20.0 if cfo_ni >= 0.8 else 12.0 if cfo_ni >= 0.5 else 5.0 if cfo_ni >= 0 else 0.0
         )
-    debt_assets = row.get("Debt / Assets %")
-    if pd.notna(debt_assets):
+    debt_assets = _latest_valid_val(metrics, "Debt / Assets %")
+    if debt_assets is not None:
         components["Leverage"] = (
             25.0 if debt_assets <= 10 else 20.0 if debt_assets <= 25 else 14.0 if debt_assets <= 40 else 7.0 if debt_assets <= 60 else 0.0
         )
-    margin = row.get("Net margin %")
-    if previous is not None and pd.notna(margin) and pd.notna(previous.get("Net margin %")):
-        delta = margin - previous.get("Net margin %")
+    nm_series = pd.to_numeric(metrics.get("Net margin %"), errors="coerce").dropna()
+    if len(nm_series) >= 2:
+        delta = float(nm_series.iloc[-1] - nm_series.iloc[-2])
         components["Margin trend"] = 25.0 if delta >= 2 else 20.0 if delta >= 0 else 12.0 if delta >= -2 else 5.0
     score = round(sum(components.values()) / len(components) * 4, 1) if len(components) >= 2 else None
     note = (
