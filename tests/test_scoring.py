@@ -143,3 +143,67 @@ def test_trajectories_and_deterioration_event_triggers():
     )
     assert report["stance"] == "Cautious research stance"
     assert any("EFSD" in c for c in report["concerns"])
+
+
+def test_screener_interim_half_year_balance_sheet_does_not_break_annual_metrics():
+    """Regression test: Screener appends Sep interim Balance Sheet onto Mar annual tables."""
+    from equitylens.analysis import canonicalize
+    from equitylens.screener import parse_screener_html
+
+    html = """
+    <html><body>
+      <h1>Reliance Industries Ltd</h1>
+      <section id="profit-loss"><table>
+        <thead><tr><th></th><th>Mar 2023</th><th>Mar 2024</th><th>Mar 2025</th><th>Mar 2026</th><th>TTM</th></tr></thead>
+        <tbody>
+          <tr><td>Sales +</td><td>8,77,835</td><td>9,01,064</td><td>9,64,693</td><td>10,20,000</td><td>10,50,000</td></tr>
+          <tr><td>Expenses +</td><td>7,35,000</td><td>7,38,000</td><td>7,90,000</td><td>8,30,000</td><td>8,55,000</td></tr>
+          <tr><td>Operating Profit</td><td>1,42,835</td><td>1,63,064</td><td>1,74,693</td><td>1,90,000</td><td>1,95,000</td></tr>
+          <tr><td>OPM %</td><td>16%</td><td>18%</td><td>18%</td><td>19%</td><td>19%</td></tr>
+          <tr><td>Interest</td><td>19,571</td><td>23,118</td><td>24,269</td><td>25,000</td><td>25,500</td></tr>
+          <tr><td>Net Profit +</td><td>74,088</td><td>79,020</td><td>81,309</td><td>88,500</td><td>91,000</td></tr>
+        </tbody>
+      </table></section>
+      <section id="balance-sheet"><table>
+        <thead><tr><th></th><th>Mar 2023</th><th>Mar 2024</th><th>Mar 2025</th><th>Mar 2026</th><th>Sep 2026</th></tr></thead>
+        <tbody>
+          <tr><td>Equity Capital</td><td>6,766</td><td>6,766</td><td>13,532</td><td>13,532</td><td>13,532</td></tr>
+          <tr><td>Reserves</td><td>7,09,106</td><td>7,86,715</td><td>8,29,668</td><td>8,95,000</td><td>9,30,000</td></tr>
+          <tr><td>Borrowings +</td><td>3,34,392</td><td>3,46,142</td><td>3,69,575</td><td>3,70,000</td><td>3,65,000</td></tr>
+          <tr><td>Total Assets</td><td>16,07,431</td><td>17,55,986</td><td>19,50,121</td><td>20,00,000</td><td>20,50,000</td></tr>
+        </tbody>
+      </table></section>
+      <section id="cash-flow"><table>
+        <thead><tr><th></th><th>Mar 2023</th><th>Mar 2024</th><th>Mar 2025</th><th>Mar 2026</th></tr></thead>
+        <tbody>
+          <tr><td>Cash from Operating Activity +</td><td>1,15,032</td><td>1,58,788</td><td>1,78,703</td><td>1,92,000</td></tr>
+        </tbody>
+      </table></section>
+      <section id="ratios"><table>
+        <thead><tr><th></th><th>Mar 2023</th><th>Mar 2024</th><th>Mar 2025</th><th>Mar 2026</th></tr></thead>
+        <tbody>
+          <tr><td>Debtor Days</td><td>12</td><td>13</td><td>14</td><td>14</td></tr>
+          <tr><td>ROCE %</td><td>9%</td><td>10%</td><td>10%</td><td>11%</td></tr>
+        </tbody>
+      </table></section>
+    </body></html>
+    """
+    parsed = parse_screener_html(html, "RELIANCE", frequency="annual")
+    canon = canonicalize(parsed.normalized, frequency="annual")
+    # Sep 2026 interim-only BS row must be excluded from annual alignment
+    assert pd.to_datetime(canon["Period"].iloc[-1]).strftime("%Y-%m-%d") == "2026-03-31"
+    # Debtor Days -> implied Receivables must be derived automatically
+    assert pd.notna(canon["Receivables"].iloc[-1])
+
+    metrics = calculate_metrics(canon, frequency="annual")
+    efqrs = compute_efqrs(metrics, frequency="annual")
+    efsd = compute_efsd(metrics, frequency="annual")
+    traj = compute_trajectories(metrics, frequency="annual")
+
+    assert efqrs["coverage_pct"] == 100.0
+    assert all(c["score"] is not None for c in efqrs["components"])
+    assert efsd["coverage_pct"] == 100.0
+    assert all(s["score"] is not None for s in efsd["signals"])
+    for key in ("Growth", "Cash Conversion", "Leverage", "Operating Margin"):
+        assert traj[key]["direction"] in {"Improving", "Stable", "Weakening"}
+
