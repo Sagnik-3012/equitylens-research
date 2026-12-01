@@ -240,11 +240,34 @@ if submitted and query_input.strip():
 
 if "eq_query" not in st.session_state:
     st.title("EquityLens — Financial Quality & Divergence Intelligence")
-    st.markdown(
-        "Analyse Indian NSE/BSE or global listed companies using two proprietary cross-statement frameworks:\n"
-        "- **EFQRS (Financial Quality & Resilience Score, 0–100):** Measures how reliably a company converts growth, accounting profits, and capital into sustainable financial strength across **5 components** (Growth Quality, Earnings-to-Cash Integrity, Balance Sheet Stress Resistance, Capital Efficiency & Retention, and Operating Consistency).\n"
-        "- **EFSD (Financial Signal Divergence, 0–100):** Measures how internally inconsistent the Income Statement, Cash Flow Statement, and Balance Sheet are across **4 cross-statement divergence signals**."
+    st.info(
+        "**What this dashboard does:** EquityLens is a first-pass research and due-diligence workbench built for "
+        "**equity, credit, and forensic analysts** reviewing Indian NSE/BSE (and global) non-financial companies. "
+        "Before you spend hours reading a 300-page annual report, it tests whether a company's reported growth "
+        "is backed by real cash flows and a resilient balance sheet—and flags where the financial statements contradict one another."
     )
+    g_cols = st.columns(4)
+    g_cols[0].markdown(
+        "**1. EFQRS (0–100)**  \n"
+        "*Financial Quality & Resilience*  \n"
+        "Higher = stronger. Scores growth coherence, 3–5Y cash conversion, debt stress resistance, capital efficiency, and margin stability."
+    )
+    g_cols[1].markdown(
+        "**2. EFSD (0–100)**  \n"
+        "*Cross-Statement Divergence*  \n"
+        "Lower = better alignment. Flags when P&L growth is contradicted by falling CFO, surging receivables, asset bloat, or rising debt."
+    )
+    g_cols[2].markdown(
+        "**3. 4 Trajectories**  \n"
+        "*Directional Momentum*  \n"
+        "Tracks whether Growth, Cash Conversion, Leverage, and Operating Margin are **Improving**, **Stable**, or **Weakening**."
+    )
+    g_cols[3].markdown(
+        "**4. Deterioration Watchlist (Y_t)**  \n"
+        "*Early-Warning Triggers*  \n"
+        "Monitors 5 fundamental breakdown rules. **No Buy/Sell ratings or stock-price tips**—designed purely for analyst triage."
+    )
+    st.markdown("#### Pick a sample NSE stock to explore, or enter any ticker in the sidebar:")
     quick_cols = st.columns(4)
     for col, sample in zip(quick_cols, ["INFY", "TCS", "RELIANCE", "ITC"]):
         if col.button(f"Analyse {sample} (NSE)", use_container_width=True):
@@ -384,6 +407,21 @@ if trajectories:
         col.markdown(f"**{key} Trajectory**  \n{_trajectory_badge(t_info['direction'])}")
         if t_info.get("detail"):
             col.caption(t_info["detail"])
+
+with st.expander("ℹ️ How to read this dashboard (plain-English analyst guide)", expanded=False):
+    st.markdown(
+        """
+        **Purpose & Audience:** Designed for **equity research, credit, and forensic analysts** doing first-pass screening on non-financial companies. It tells you *how strong the business fundamentals look* and *where to dig deeper in filings*—it is **not** a Buy/Sell recommendation, target price, or short-term trading signal.
+
+        - **EFQRS — Financial Quality & Resilience Score (0–100 · Higher is stronger):** Measures how reliably the company converts growth and capital into cash-backed financial strength (`80–100` Strong · `65–79` Above-average · `50–64` Mixed · `35–49` Weakening · `0–34` Vulnerable).
+        - **EFSD — Financial Signal Divergence (0–100 · Lower is better):** Measures internal contradictions across the P&L, Cash Flow Statement, and Balance Sheet (`<25` Aligned · `25–49` Moderate friction · `50–74` Elevated divergence · `75+` High divergence).
+        - **Reading EFQRS + EFSD together:**
+          - **High EFQRS + Low EFSD:** High-quality compounder whose accounting profits are corroborated by cash flows and balance-sheet discipline.
+          - **High EFQRS + Elevated EFSD:** Headline profitability looks strong, but working-capital build, accruals, or debt growth warrant footnote scrutiny.
+          - **Low EFQRS + Elevated EFSD:** Weak fundamentals compounded by cross-statement inconsistencies—top priority for forensic/credit review.
+        - **Trajectories & Deterioration Watchlist (`Y_t`):** Tracks period-over-period direction across 4 pillars and counts how many of the 5 fundamental deterioration triggers are active today. Supervised ML deterioration probabilities are intentionally withheld until calibrated on a multi-company historical panel (Phase 2).
+        """
+    )
 
 # ------------------------------------------------------------------
 # TABBED ANALYST WORKSPACE
