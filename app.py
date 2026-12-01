@@ -85,6 +85,8 @@ def _trajectory_badge(direction: str) -> str:
         return "🔴 Weakening"
     if d == "stable":
         return "🟡 Stable"
+    if "quarterly" in d:
+        return "ℹ️ Annual-only item"
     return "⚪ Insufficient data"
 
 
@@ -661,7 +663,7 @@ with tab_forensic:
                 "CFO / Revenue %", "Free cash flow", "FCF / Net income", "Revenue-CFO Divergence (pp)",
                 "Total assets", "Asset growth %", "Total equity", "Reserves growth %",
                 "Total debt", "Debt growth %", "Debt / Assets %", "Debt / Equity",
-                "Interest coverage", "Current ratio", "ROE (ending equity) %", "ROA (ending assets) %",
+                "Interest coverage", "Current ratio", "ROE (ending equity) %", "ROA (ending assets) %", "ROCE %",
                 "Incremental NI / Incremental Assets",
             ] if c in metrics.columns
         ]
