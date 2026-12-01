@@ -367,7 +367,7 @@ def fetch_statements_and_analyze(
     )
 
     if bundle.normalized:
-        bundle.canonical = canonicalize(bundle.normalized)
+        bundle.canonical = canonicalize(bundle.normalized, frequency=freq)
         if not bundle.canonical.empty:
             bundle.metrics = calculate_metrics(bundle.canonical, frequency=freq)
             bundle.alerts = research_alerts(bundle.metrics)
